@@ -1291,16 +1291,30 @@ function verifyCsrfIfCookie(req, viaCookie) {
   }
   return false;
 }
-function setSessionCookie(res, token) {
+function isHttpsRequest(req) {
+  if (!req) return process.env.NODE_ENV === "production";
+  if (req.secure) return true;
+  const xfProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (xfProto === "https") return true;
+  const origin = String(req.headers.origin || "").toLowerCase();
+  if (origin.startsWith("https://")) return true;
+  const host = String(req.headers.host || "").toLowerCase();
+  if (host.startsWith("localhost") || host.startsWith("127.0.0.1")) return false;
+  return process.env.NODE_ENV === "production";
+}
+function cookieFlagsForRequest(req) {
+  return isHttpsRequest(req) ? "Path=/; HttpOnly; Secure; SameSite=None; Partitioned" : "Path=/; HttpOnly; SameSite=Lax";
+}
+function setSessionCookie(res, token, req) {
   res.setHeader(
     "Set-Cookie",
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${SESSION_MAX_AGE_SEC}`
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; ${cookieFlagsForRequest(req)}; Max-Age=${SESSION_MAX_AGE_SEC}`
   );
 }
-function clearSessionCookie(res) {
+function clearSessionCookie(res, req) {
   res.setHeader(
     "Set-Cookie",
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
+    `${SESSION_COOKIE_NAME}=; ${cookieFlagsForRequest(req)}; Max-Age=0`
   );
 }
 function makeId(prefix) {
@@ -1410,7 +1424,7 @@ function registerAppRoutes(app) {
         forceRole: role
       });
       const token = await appDb.createSession(user.uid);
-      setSessionCookie(res, token);
+      setSessionCookie(res, token, req);
       res.status(201).json({
         user: toSafeUser(user),
         token,
@@ -1436,7 +1450,7 @@ function registerAppRoutes(app) {
         return;
       }
       const token = await appDb.createSession(user.uid);
-      setSessionCookie(res, token);
+      setSessionCookie(res, token, req);
       res.json({
         user: toSafeUser(user),
         token,
@@ -1451,10 +1465,10 @@ function registerAppRoutes(app) {
     try {
       const { token } = extractSessionToken(req);
       if (token) await appDb.revokeSession(token);
-      clearSessionCookie(res);
+      clearSessionCookie(res, req);
       res.json({ ok: true });
     } catch {
-      clearSessionCookie(res);
+      clearSessionCookie(res, req);
       res.json({ ok: true });
     }
   });
@@ -7686,11 +7700,19 @@ var ALLOWED_FRAMEWORKS = ["CBC", "OBC"];
 var ALLOWED_TERMS = ["Term 1", "Term 2", "Term 3"];
 var ALLOWED_UPLOAD_EXTS = /* @__PURE__ */ new Set([".pdf", ".docx", ".xlsx"]);
 var ALLOWED_UPLOAD_MIMES = /* @__PURE__ */ new Set([
+  "",
   "application/pdf",
+  "application/x-pdf",
+  "application/acrobat",
+  "application/vnd.pdf",
+  "text/pdf",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+  "application/zip",
+  "application/x-zip-compressed",
   "application/octet-stream"
-  // Some browsers send this for docx/xlsx
+  // Some browsers/mobile OSes send this for pdf/docx/xlsx
 ]);
 var upload = multer({
   storage: multer.memoryStorage(),
@@ -7704,8 +7726,13 @@ var upload = multer({
       cb(new Error("Only PDF (.pdf), Word (.docx), and Excel (.xlsx) files are allowed."));
       return;
     }
-    if (!ALLOWED_UPLOAD_MIMES.has(file.mimetype)) {
-      cb(new Error("Invalid file MIME type for curriculum upload."));
+    const normalizedMime = String(file.mimetype || "").toLowerCase().trim();
+    if (normalizedMime && !ALLOWED_UPLOAD_MIMES.has(normalizedMime)) {
+      cb(
+        new Error(
+          `Unsupported file MIME type ("${normalizedMime}") for ${ext} upload. Please upload a standard PDF, DOCX, or XLSX file.`
+        )
+      );
       return;
     }
     cb(null, true);
@@ -8554,10 +8581,25 @@ async function requireAdmin2(req, res, next) {
     next();
     return;
   }
-  const caller = await verifyAppCaller(req);
-  if (caller?.isAdmin) {
-    next();
-    return;
+  const { token, viaCookie } = extractSessionToken(req);
+  if (token) {
+    if (!verifyCsrfIfCookie(req, viaCookie)) {
+      res.status(403).json({
+        error: "Security check blocked this request (missing header or mismatched origin). Refresh the page and try again."
+      });
+      return;
+    }
+    const user = await appDb.validateSession(token);
+    if (user) {
+      if (user.role === "admin") {
+        next();
+        return;
+      }
+      res.status(403).json({
+        error: "Administrator access required. Your current account is signed in as a Teacher."
+      });
+      return;
+    }
   }
   res.status(401).json({
     error: "Administrator authentication required. Please sign in with an authorised admin account."
@@ -8795,8 +8837,9 @@ async function startServer() {
     (req, res, next) => {
       upload.single("file")(req, res, (err) => {
         if (err) {
-          res.status(400).json({
-            error: err instanceof Error ? err.message : "File upload validation failed."
+          const isMulterSize = err instanceof Error && "code" in err && err.code === "LIMIT_FILE_SIZE";
+          res.status(isMulterSize ? 413 : 400).json({
+            error: isMulterSize ? "This file exceeds the 20 MB upload limit. Please compress or split the PDF and try again." : err instanceof Error ? err.message : "File upload validation failed."
           });
           return;
         }
