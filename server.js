@@ -7182,6 +7182,44 @@ var EXTRACTION_JSON_SCHEMA = {
   },
   required: ["records"]
 };
+var AI_SCAN_TIMEOUT_MS = 45e3;
+var AI_CHUNK_TIMEOUT_MS = 3e4;
+var AI_TOTAL_BUDGET_MS = 55e3;
+var AI_CHUNK_CONCURRENCY = 3;
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1e3)}s`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+function classifyAiError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const upper = raw.toUpperCase();
+  if (upper.includes("API_KEY_INVALID") || upper.includes("API KEY NOT VALID") || upper.includes("INVALID_API_KEY") || upper.includes("PERMISSION_DENIED") || /\b401\b/.test(raw) || /\b403\b/.test(raw)) {
+    return { fatal: true, reason: "Invalid or unauthorized GEMINI_API_KEY" };
+  }
+  if (upper.includes("NOT_FOUND") || /\b404\b/.test(raw)) {
+    return { fatal: true, reason: "Configured AI model was not found" };
+  }
+  if (upper.includes("RESOURCE_EXHAUSTED") || /\b429\b/.test(raw)) {
+    return { fatal: true, reason: "AI API quota or rate limit exceeded (429)" };
+  }
+  if (upper.includes("TIMED OUT")) {
+    return { fatal: false, reason: "AI request timed out" };
+  }
+  return { fatal: false, reason: raw.slice(0, 140) || "AI extraction error" };
+}
 async function extractCurriculumFromUpload(params) {
   const {
     buffer,
@@ -7245,6 +7283,7 @@ async function extractCurriculumFromUpload(params) {
     };
   }
   const canonicalGradesList = CANONICAL_GRADES.join(", ");
+  let aiErrorNote = "";
   if (ai) {
     const gradeInstruction = extractAllGrades ? [
       `MULTI-GRADE SYLLABUS MODE: Extract EVERY grade/form covered in this document \u2014 do NOT skip or drop any grade.`,
@@ -7286,28 +7325,33 @@ async function extractCurriculumFromUpload(params) {
             extractionNotes: "This scanned PDF has no selectable text and exceeds 16 MB for inline OCR extraction. Upload a smaller or text-searchable PDF."
           };
         }
-        const interaction = await withRetry2(
-          () => ai.interactions.create({
-            model: modelName,
-            store: false,
-            generation_config: { thinking_level: "low" },
-            input: [
-              {
-                type: "document",
-                data: buffer.toString("base64"),
-                mime_type: "application/pdf"
-              },
-              {
+        const interaction = await withTimeout(
+          withRetry2(
+            () => ai.interactions.create({
+              model: modelName,
+              store: false,
+              generation_config: { thinking_level: "low" },
+              input: [
+                {
+                  type: "document",
+                  data: buffer.toString("base64"),
+                  mime_type: "application/pdf"
+                },
+                {
+                  type: "text",
+                  text: baseHeader
+                }
+              ],
+              response_format: {
                 type: "text",
-                text: baseHeader
+                mime_type: "application/json",
+                schema: EXTRACTION_JSON_SCHEMA
               }
-            ],
-            response_format: {
-              type: "text",
-              mime_type: "application/json",
-              schema: EXTRACTION_JSON_SCHEMA
-            }
-          })
+            }),
+            2
+          ),
+          AI_SCAN_TIMEOUT_MS,
+          "Scanned PDF extraction"
         );
         const rawText = (interaction.output_text ?? "").trim();
         if (rawText) {
@@ -7334,15 +7378,18 @@ async function extractCurriculumFromUpload(params) {
         const chunks = splitTextIntoChunks(extractedText);
         const collected = [];
         let succeededChunks = 0;
+        let stopAi = false;
+        let budgetHit = false;
+        const aiStartTime = Date.now();
         let activeGrade = extractAllGrades ? normalizeGradeLabel(originalFilename) : gradeHint ? normalizeGradeLabel(gradeHint) : normalizeGradeLabel(originalFilename);
-        for (let i = 0; i < chunks.length; i++) {
-          const carryNote = activeGrade && i > 0 ? `
-Carry-over active grade from previous section: "${activeGrade}" (use this until a new Grade/Form heading appears in this section, then switch immediately).` : "";
+        const processChunk = async (idx, carryGrade) => {
+          const carryNote = carryGrade && idx > 0 ? `
+Carry-over active grade from previous section: "${carryGrade}" (use this until a new Grade/Form heading appears in this section, then switch immediately).` : "";
           const chunkHeader = chunks.length > 1 ? `${baseHeader}
 
-[Processing section ${i + 1} of ${chunks.length} \u2014 extract every topic appearing in this section.]${carryNote}` : baseHeader;
-          try {
-            const interaction = await withRetry2(
+[Processing section ${idx + 1} of ${chunks.length} \u2014 extract every topic appearing in this section.]${carryNote}` : baseHeader;
+          const interaction = await withTimeout(
+            withRetry2(
               () => ai.interactions.create({
                 model: modelName,
                 store: false,
@@ -7350,38 +7397,74 @@ Carry-over active grade from previous section: "${activeGrade}" (use this until 
                 input: `${chunkHeader}
 
 Document text:
-${chunks[i]}`,
+${chunks[idx]}`,
                 response_format: {
                   type: "text",
                   mime_type: "application/json",
                   schema: EXTRACTION_JSON_SCHEMA
                 }
-              })
-            );
-            const rawText = (interaction.output_text ?? "").trim();
-            if (rawText) {
-              const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-              const parsed = JSON.parse(cleanedJson);
-              const cleaned = mapCleanRecords(parsed.records ?? [], activeGrade);
-              collected.push(...cleaned);
-              const lastHeading = detectLastGradeHeading(chunks[i]);
+              }),
+              2
+            ),
+            AI_CHUNK_TIMEOUT_MS,
+            `Section ${idx + 1} extraction`
+          );
+          const rawText = (interaction.output_text ?? "").trim();
+          if (!rawText) return { records: [], idx };
+          const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+          const parsed = JSON.parse(cleanedJson);
+          const cleaned = mapCleanRecords(parsed.records ?? [], carryGrade);
+          return { records: cleaned, idx };
+        };
+        for (let batchStart = 0; batchStart < chunks.length && !stopAi; ) {
+          if (batchStart > 0 && Date.now() - aiStartTime >= AI_TOTAL_BUDGET_MS) {
+            budgetHit = true;
+            break;
+          }
+          const batchSize = batchStart === 0 ? 1 : AI_CHUNK_CONCURRENCY;
+          const batchIndices = [];
+          for (let j = batchStart; j < Math.min(chunks.length, batchStart + batchSize); j++) {
+            batchIndices.push(j);
+          }
+          const batchCarryGrade = activeGrade;
+          const results = await Promise.allSettled(
+            batchIndices.map((idx) => processChunk(idx, batchCarryGrade))
+          );
+          for (let k = 0; k < results.length; k++) {
+            const res = results[k];
+            const idx = batchIndices[k];
+            if (res.status === "fulfilled") {
+              const cleaned = res.value.records;
+              if (cleaned.length > 0 || chunks.length === 1) {
+                collected.push(...cleaned);
+                succeededChunks++;
+              }
+              const lastHeading = detectLastGradeHeading(chunks[idx]);
               const lastRecWithGrade = [...cleaned].reverse().find((r) => r.grade && !r.gradeUncertain);
               if (lastHeading) {
                 activeGrade = lastHeading;
               } else if (lastRecWithGrade) {
                 activeGrade = lastRecWithGrade.grade;
               }
-              succeededChunks++;
+            } else {
+              const classified = classifyAiError(res.reason);
+              console.error(
+                `Gemini extraction failed for chunk ${idx + 1}/${chunks.length}: ${classified.reason}`
+              );
+              if (!aiErrorNote) aiErrorNote = classified.reason;
+              if (classified.fatal) {
+                stopAi = true;
+              }
             }
-          } catch (chunkErr) {
-            console.error(`Gemini extraction failed for chunk ${i + 1}/${chunks.length}:`, chunkErr);
           }
+          batchStart += batchIndices.length;
         }
         const merged = mergeDraftRecords(collected);
         if (merged.length > 0) {
           const { detectedGrades, gradeUncertainCount } = summarizeGrades(merged);
           const truncatedNote = extractedText.length > MAX_AI_CHUNKS * CHUNK_SIZE_CHARS ? " (very large document reached section limit)" : "";
-          const partialNote = succeededChunks < chunks.length ? ` (${succeededChunks}/${chunks.length} sections succeeded)` : "";
+          const budgetNote = budgetHit ? ` (stopped early at ${Math.round(AI_TOTAL_BUDGET_MS / 1e3)}s time limit \u2014 split PDF to extract remaining sections)` : "";
+          const partialNote = succeededChunks < chunks.length && !budgetHit ? ` (${succeededChunks}/${chunks.length} sections succeeded)` : "";
           const gradesNote = detectedGrades.length > 0 ? ` across ${detectedGrades.join(", ")}` : "";
           const uncertainNote = gradeUncertainCount > 0 ? ` (${gradeUncertainCount} held for grade review)` : "";
           return {
@@ -7390,12 +7473,14 @@ ${chunks[i]}`,
             extractionStatus: "processed",
             detectedGrades,
             gradeUncertainCount,
-            extractionNotes: `Extracted ${merged.length} structured topic record(s) across ${succeededChunks} section(s) of ${originalFilename}${gradesNote}${uncertainNote}${partialNote}${truncatedNote}.`
+            extractionNotes: `Extracted ${merged.length} structured topic record(s) across ${succeededChunks} section(s) of ${originalFilename}${gradesNote}${uncertainNote}${partialNote}${budgetNote}${truncatedNote}.`
           };
         }
       }
     } catch (err) {
-      console.error("Gemini extraction fallback triggered:", err);
+      const classified = classifyAiError(err);
+      aiErrorNote = classified.reason;
+      console.error("Gemini extraction fallback triggered:", classified.reason);
     }
   }
   const deterministicRecords = parsePlainTextDeterministic(
@@ -7407,20 +7492,21 @@ ${chunks[i]}`,
     const { detectedGrades, gradeUncertainCount } = summarizeGrades(deterministicRecords);
     const gradesNote = detectedGrades.length > 0 ? ` across ${detectedGrades.join(", ")}` : "";
     const uncertainNote = gradeUncertainCount > 0 ? ` (${gradeUncertainCount} held for grade review)` : "";
+    const fallbackReason = ai ? ` (AI fallback${aiErrorNote ? `: ${aiErrorNote}` : ""})` : " (valid GEMINI_API_KEY not configured)";
     return {
       records: deterministicRecords,
       extractionMethod: "deterministic",
       extractionStatus: "processed",
       detectedGrades,
       gradeUncertainCount,
-      extractionNotes: `Extracted ${deterministicRecords.length} numbered topic record(s) via local syllabus parser${gradesNote}${uncertainNote}${ai ? " (AI fallback)" : " (AI key not configured)"}. Please review and enrich any missing outcomes before publishing.`
+      extractionNotes: `Extracted ${deterministicRecords.length} numbered topic record(s) via local syllabus parser${gradesNote}${uncertainNote}${fallbackReason}. Please review and enrich any missing outcomes before publishing.`
     };
   }
   return {
     records: [],
     extractionMethod: "deterministic",
     extractionStatus: "needs_review",
-    extractionNotes: extractedText.length < 100 ? "No selectable text was found in this file (it may be scanned or image-based). Configure GEMINI_API_KEY for scanned PDF extraction or add topics manually." : "Document text was read, but no standard numbered syllabus headings (e.g., 5.14 Topic Name or TOPIC 1: Name) were detected automatically. You can add structured entries manually in the Admin editor."
+    extractionNotes: extractedText.length < 100 ? `No selectable text was found in this file (it may be scanned or image-based). ${aiErrorNote ? `AI OCR failed: ${aiErrorNote}.` : "Configure a valid GEMINI_API_KEY for scanned PDF extraction or add topics manually."}` : `Document text was read, but no standard numbered syllabus headings (e.g., 5.14 Topic Name or TOPIC 1: Name) were detected automatically.${aiErrorNote ? ` AI extraction failed: ${aiErrorNote}.` : ""} You can add structured entries manually in the Admin editor.`
   };
 }
 
@@ -7978,8 +8064,8 @@ function sanitizeLogoDataUrl(value) {
   return void 0;
 }
 function getAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || apiKey.length < 20 || /^\d+$/.test(apiKey)) {
     return null;
   }
   return new GoogleGenAI({
