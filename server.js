@@ -121,7 +121,9 @@ var AppDatabase = class {
     this.pool = null;
     this.mode = "local_json";
     this.ready = false;
+    this.initPromise = null;
     this.initError = null;
+    this.initErrorCode = null;
     this.localCache = null;
   }
   getMode() {
@@ -133,6 +135,9 @@ var AppDatabase = class {
   getInitError() {
     return this.initError;
   }
+  getInitErrorCode() {
+    return this.initErrorCode;
+  }
   isMysqlConfigured() {
     return Boolean(
       (process.env.DB_HOST || "").trim() && (process.env.DB_NAME || "").trim() && (process.env.DB_USER || "").trim()
@@ -140,53 +145,92 @@ var AppDatabase = class {
   }
   async init() {
     if (this.ready) return;
-    if (this.isMysqlConfigured()) {
-      try {
-        const rawPort = (process.env.DB_PORT || "").trim();
-        const parsedPort = rawPort ? Number(rawPort) : 3306;
-        const safePort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3306;
-        if (rawPort && safePort !== parsedPort) {
-          console.warn(
-            `Invalid DB_PORT (${rawPort}); expected 1-65535. Using default MySQL port 3306.`
-          );
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      if (this.isMysqlConfigured()) {
+        try {
+          const rawPort = (process.env.DB_PORT || "").trim();
+          const parsedPort = rawPort ? Number(rawPort) : 3306;
+          const safePort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3306;
+          if (rawPort && safePort !== parsedPort) {
+            console.warn(
+              `Invalid DB_PORT (${rawPort}); expected 1-65535. Using default MySQL port 3306.`
+            );
+          }
+          const safeHost = (process.env.DB_HOST || "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+          this.pool = mysql.createPool({
+            host: safeHost,
+            port: safePort,
+            database: (process.env.DB_NAME || "").trim(),
+            user: (process.env.DB_USER || "").trim(),
+            password: process.env.DB_PASSWORD || "",
+            waitForConnections: true,
+            connectionLimit: 10,
+            queueLimit: 0,
+            connectTimeout: 8e3,
+            enableKeepAlive: true,
+            charset: "utf8mb4"
+          });
+          await this.pool.query("SELECT 1");
+          await this.ensureMysqlSchema();
+          this.mode = "mysql";
+          this.ready = true;
+          this.initError = null;
+          this.initErrorCode = null;
+          console.log("Luta Plan database connected: MySQL");
+          return;
+        } catch (err) {
+          const failedPool = this.pool;
+          this.pool = null;
+          if (failedPool) {
+            failedPool.end().catch(() => {
+            });
+          }
+          this.initError = err instanceof Error ? err.message : String(err);
+          const rawCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
+          this.initErrorCode = /^[A-Z0-9_]{2,48}$/.test(rawCode) ? rawCode : "MYSQL_INIT_ERROR";
+          console.error("MySQL connection failed; falling back to local JSON store:", this.initError);
         }
-        const safeHost = (process.env.DB_HOST || "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-        this.pool = mysql.createPool({
-          host: safeHost,
-          port: safePort,
-          database: (process.env.DB_NAME || "").trim(),
-          user: (process.env.DB_USER || "").trim(),
-          password: process.env.DB_PASSWORD || "",
-          waitForConnections: true,
-          connectionLimit: 10,
-          queueLimit: 0,
-          charset: "utf8mb4"
-        });
-        await this.pool.query("SELECT 1");
-        await this.ensureMysqlSchema();
-        this.mode = "mysql";
-        this.ready = true;
-        this.initError = null;
-        console.log("Luta Plan database connected: MySQL");
-        return;
-      } catch (err) {
-        this.initError = err instanceof Error ? err.message : String(err);
-        console.error("MySQL connection failed; falling back to local JSON store:", this.initError);
-        this.pool = null;
       }
+      this.mode = "local_json";
+      this.ensureLocalStore();
+      this.ready = true;
+      console.log("Luta Plan database mode: local JSON store (set DB_HOST, DB_NAME, DB_USER, DB_PASSWORD for MySQL)");
+    })();
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
     }
-    this.mode = "local_json";
-    this.ensureLocalStore();
-    this.ready = true;
-    console.log("Luta Plan database mode: local JSON store (set DB_HOST, DB_NAME, DB_USER, DB_PASSWORD for MySQL)");
   }
   ensureLocalStore() {
     if (this.localCache) return this.localCache;
-    fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
+    try {
+      fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
+    } catch (err) {
+      console.warn("Warning: could not create data directory for app-store.json:", err);
+    }
     if (fs.existsSync(LOCAL_STORE_PATH)) {
       try {
         const raw = JSON.parse(fs.readFileSync(LOCAL_STORE_PATH, "utf8"));
-        this.localCache = { ...emptyLocalStore(), ...raw };
+        const base = emptyLocalStore();
+        const obj = (val, fallback) => val && typeof val === "object" && !Array.isArray(val) ? val : fallback;
+        this.localCache = {
+          version: typeof raw?.version === "number" ? raw.version : 1,
+          users: obj(raw?.users, base.users),
+          sessions: obj(raw?.sessions, base.sessions),
+          schools: obj(raw?.schools, base.schools),
+          schoolMembers: obj(raw?.schoolMembers, base.schoolMembers),
+          planningRecords: obj(raw?.planningRecords, base.planningRecords),
+          notifications: obj(raw?.notifications, base.notifications),
+          workLogs: obj(raw?.workLogs, base.workLogs),
+          curriculumMirror: obj(raw?.curriculumMirror, base.curriculumMirror),
+          packages: obj(raw?.packages, base.packages),
+          billingConfig: obj(raw?.billingConfig, base.billingConfig),
+          subscriptions: obj(raw?.subscriptions, base.subscriptions),
+          payments: obj(raw?.payments, base.payments),
+          usageLogs: obj(raw?.usageLogs, base.usageLogs)
+        };
         return this.localCache;
       } catch {
       }
@@ -197,10 +241,14 @@ var AppDatabase = class {
   }
   persistLocalStore() {
     if (!this.localCache) return;
-    fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
-    const tmpPath = `${LOCAL_STORE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.localCache, null, 2), "utf8");
-    fs.renameSync(tmpPath, LOCAL_STORE_PATH);
+    try {
+      fs.mkdirSync(path2.dirname(LOCAL_STORE_PATH), { recursive: true });
+      const tmpPath = `${LOCAL_STORE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.localCache, null, 2), "utf8");
+      fs.renameSync(tmpPath, LOCAL_STORE_PATH);
+    } catch (err) {
+      console.error("Warning: could not persist data/app-store.json:", err);
+    }
   }
   async ensureMysqlSchema() {
     if (!this.pool) return;
@@ -359,24 +407,24 @@ var AppDatabase = class {
   async listUsers() {
     await this.init();
     if (this.pool) {
-      const [rows] = await this.pool.execute(
-        "SELECT * FROM users ORDER BY created_at DESC LIMIT 200"
+      const [rows] = await this.pool.query(
+        "SELECT uid, email, password_hash, teacher_name, role, school_id, school_name, profile_json, created_at, updated_at FROM users ORDER BY created_at DESC LIMIT 5000"
       );
       return rows.map((r) => this.mapMysqlUser(r));
     }
     return Object.values(this.ensureLocalStore().users).sort(
-      (a, b) => b.createdAt.localeCompare(a.createdAt)
+      (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
     );
   }
   mapMysqlUser(r) {
     return {
-      uid: String(r.uid),
-      email: String(r.email),
-      passwordHash: String(r.password_hash),
-      teacherName: String(r.teacher_name),
+      uid: String(r.uid || ""),
+      email: String(r.email || ""),
+      passwordHash: String(r.password_hash || ""),
+      teacherName: String(r.teacher_name || "Educator"),
       role: r.role === "admin" ? "admin" : "teacher",
-      schoolId: String(r.school_id),
-      schoolName: String(r.school_name),
+      schoolId: String(r.school_id || "default-school"),
+      schoolName: String(r.school_name || ""),
       profileJson: parseJsonObject(r.profile_json),
       createdAt: toIso(r.created_at),
       updatedAt: toIso(r.updated_at)
@@ -762,14 +810,14 @@ var AppDatabase = class {
       curriculumMirror: "curriculum_mirror"
     };
     if (this.pool) {
-      const [rows] = await this.pool.execute(
-        `SELECT * FROM ${tableMap[collection]} LIMIT 500`
+      const [rows] = await this.pool.query(
+        `SELECT id, data_json, created_at, updated_at FROM ${tableMap[collection]} LIMIT 5000`
       );
       return rows.map((r) => ({
         id: String(r.id),
         data: parseJsonObject(r.data_json),
-        createdAt: String(r.created_at),
-        updatedAt: String(r.updated_at)
+        createdAt: toIso(r.created_at),
+        updatedAt: toIso(r.updated_at)
       }));
     }
     return Object.values(this.ensureLocalStore()[collection]);
@@ -843,23 +891,23 @@ var AppDatabase = class {
     await this.init();
     if (this.pool) {
       const [rows] = filterUserId ? await this.pool.execute(
-        "SELECT * FROM payments WHERE user_id = ? ORDER BY created_at DESC LIMIT 200",
+        "SELECT id, user_id, school_id, data_json, created_at, updated_at FROM payments WHERE user_id = ? ORDER BY created_at DESC LIMIT 500",
         [filterUserId]
-      ) : await this.pool.execute(
-        "SELECT * FROM payments ORDER BY created_at DESC LIMIT 300"
+      ) : await this.pool.query(
+        "SELECT id, user_id, school_id, data_json, created_at, updated_at FROM payments ORDER BY created_at DESC LIMIT 1000"
       );
       return rows.map((r) => ({
         id: String(r.id),
         userId: String(r.user_id),
         schoolId: String(r.school_id),
         data: parseJsonObject(r.data_json),
-        createdAt: String(r.created_at),
-        updatedAt: String(r.updated_at)
+        createdAt: toIso(r.created_at),
+        updatedAt: toIso(r.updated_at)
       }));
     }
     const items = Object.values(this.ensureLocalStore().payments);
     return (filterUserId ? items.filter((p) => p.userId === filterUserId) : items).sort(
-      (a, b) => b.createdAt.localeCompare(a.createdAt)
+      (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || ""))
     );
   }
   async getPayment(id) {
@@ -1328,24 +1376,42 @@ function currentPeriodKey(date = /* @__PURE__ */ new Date()) {
   const m = String(date.getUTCMonth() + 1).padStart(2, "0");
   return `${y}-${m}`;
 }
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch((err) => {
+      console.error(`API error [${req.method} ${req.originalUrl}]:`, err);
+      if (!res.headersSent) {
+        const msg = err instanceof Error && err.message ? err.message : "Internal server error.";
+        res.status(500).json({ error: msg });
+      }
+    });
+  };
+}
 async function requireUser(req, res, next) {
-  const { token, viaCookie } = extractSessionToken(req);
-  if (!token) {
-    res.status(401).json({ error: "Please sign in to continue." });
-    return;
+  try {
+    const { token, viaCookie } = extractSessionToken(req);
+    if (!token) {
+      res.status(401).json({ error: "Please sign in to continue." });
+      return;
+    }
+    if (!verifyCsrfIfCookie(req, viaCookie)) {
+      res.status(403).json({ error: "Invalid request origin." });
+      return;
+    }
+    const user = await appDb.validateSession(token);
+    if (!user) {
+      res.status(401).json({ error: "Session expired. Please sign in again." });
+      return;
+    }
+    req.appUser = user;
+    req.sessionToken = token;
+    next();
+  } catch (err) {
+    console.error(`Auth middleware error [${req.method} ${req.originalUrl}]:`, err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: "Unable to verify your session right now." });
+    }
   }
-  if (!verifyCsrfIfCookie(req, viaCookie)) {
-    res.status(403).json({ error: "Invalid request origin." });
-    return;
-  }
-  const user = await appDb.validateSession(token);
-  if (!user) {
-    res.status(401).json({ error: "Session expired. Please sign in again." });
-    return;
-  }
-  req.appUser = user;
-  req.sessionToken = token;
-  next();
 }
 async function requireAdmin(req, res, next) {
   await requireUser(req, res, () => {
@@ -1357,21 +1423,94 @@ async function requireAdmin(req, res, next) {
   });
 }
 function toSubSnapshot(id, data) {
+  const safe = data && typeof data === "object" ? data : {};
   return {
     uid: id,
-    email: String(data.email || ""),
-    packageId: String(data.packageId || ""),
-    packageName: String(data.packageName || "Plan"),
-    status: ["active", "trial", "expired", "suspended"].includes(String(data.status)) ? data.status : "expired",
-    expiresAt: String(data.expiresAt || (/* @__PURE__ */ new Date()).toISOString()),
-    monthlyAiQuota: Math.max(0, Math.round(Number(data.monthlyAiQuota) || 0)),
-    unlimitedAi: Boolean(data.unlimitedAi),
-    allowedFrameworks: Array.isArray(data.allowedFrameworks) ? data.allowedFrameworks : ["CBC", "OBC"],
-    allowedDocTypes: Array.isArray(data.allowedDocTypes) ? data.allowedDocTypes : ["lesson_plan"],
-    allowWordExport: Boolean(data.allowWordExport),
-    allowRecordsOfWork: Boolean(data.allowRecordsOfWork),
+    email: String(safe.email || ""),
+    packageId: String(safe.packageId || ""),
+    packageName: String(safe.packageName || "Plan"),
+    status: ["active", "trial", "expired", "suspended"].includes(String(safe.status)) ? safe.status : "expired",
+    expiresAt: String(safe.expiresAt || (/* @__PURE__ */ new Date()).toISOString()),
+    monthlyAiQuota: Math.max(0, Math.round(Number(safe.monthlyAiQuota) || 0)),
+    unlimitedAi: Boolean(safe.unlimitedAi),
+    allowedFrameworks: Array.isArray(safe.allowedFrameworks) ? safe.allowedFrameworks : ["CBC", "OBC"],
+    allowedDocTypes: Array.isArray(safe.allowedDocTypes) ? safe.allowedDocTypes : ["lesson_plan"],
+    allowWordExport: Boolean(safe.allowWordExport),
+    allowRecordsOfWork: Boolean(safe.allowRecordsOfWork),
     updatedAt: (/* @__PURE__ */ new Date()).toISOString()
   };
+}
+function safeSyncServerSubscription(id, data) {
+  try {
+    syncServerSubscription(toSubSnapshot(id, data));
+  } catch (err) {
+    console.warn("Warning: failed to mirror subscription to billing-gate:", err);
+  }
+}
+function buildSubscriptionPayload(params) {
+  const { uid, body, user, pkgData, adminEmail } = params;
+  const now = /* @__PURE__ */ new Date();
+  const statusRaw = String(body.status || "active");
+  const status = ["active", "trial", "expired", "suspended"].includes(statusRaw) ? statusRaw : "active";
+  const sourceRaw = String(body.source || (status === "trial" ? "trial" : "admin_grant"));
+  const source = ["mobile_money", "admin_grant", "trial"].includes(sourceRaw) ? sourceRaw : "admin_grant";
+  const cycleDays = Math.max(
+    1,
+    Math.min(3650, Math.round(Number(body.durationDays ?? pkgData?.billingCycleDays) || 30))
+  );
+  const rawExpires = typeof body.expiresAt === "string" ? Date.parse(body.expiresAt) : NaN;
+  const expiresAt = Number.isNaN(rawExpires) ? new Date(now.getTime() + cycleDays * 864e5).toISOString() : new Date(rawExpires).toISOString();
+  const rawStarts = typeof body.startsAt === "string" ? Date.parse(body.startsAt) : NaN;
+  const startsAt = Number.isNaN(rawStarts) ? now.toISOString() : new Date(rawStarts).toISOString();
+  const planType = body.planType === "school" || pkgData?.planType === "school" ? "school" : "individual";
+  const maxTeachers = planType === "school" ? Math.max(1, Math.min(5e3, Math.round(Number(body.maxTeachers ?? pkgData?.maxTeachers) || 10))) : 1;
+  const allowedFrameworks = Array.isArray(body.allowedFrameworks) && body.allowedFrameworks.length > 0 ? body.allowedFrameworks.filter((f) => f === "CBC" || f === "OBC") : Array.isArray(pkgData?.allowedFrameworks) && pkgData.allowedFrameworks.length > 0 ? pkgData.allowedFrameworks.filter((f) => f === "CBC" || f === "OBC") : ["CBC", "OBC"];
+  const allowedDocTypes = Array.isArray(body.allowedDocTypes) && body.allowedDocTypes.length > 0 ? body.allowedDocTypes.map((d) => String(d)).slice(0, 20) : Array.isArray(pkgData?.allowedDocTypes) && pkgData.allowedDocTypes.length > 0 ? pkgData.allowedDocTypes.map((d) => String(d)).slice(0, 20) : [
+    "lesson_plan",
+    "lesson_notes",
+    "scheme",
+    "weekly_forecast",
+    "assessment",
+    "activity_sheet",
+    "records_of_work",
+    "content_map",
+    "analysis_grid",
+    "sba",
+    "individual_work_plan",
+    "teaching_resources"
+  ];
+  const payload = {
+    uid,
+    email: String(body.email || user?.email || "").slice(0, 200),
+    displayName: String(body.displayName || user?.teacherName || "Educator").slice(0, 150),
+    schoolId: sanitizeId(String(body.schoolId || user?.schoolId || user?.schoolName || "default-school"), "default-school"),
+    schoolName: String(body.schoolName || user?.schoolName || "").slice(0, 200),
+    packageId: String(body.packageId || pkgData?.id || "custom-plan").slice(0, 128),
+    packageName: String(body.packageName || pkgData?.name || "Custom Plan").slice(0, 150),
+    planType,
+    maxTeachers,
+    status,
+    source,
+    startsAt,
+    expiresAt,
+    monthlyAiQuota: Math.max(
+      0,
+      Math.min(1e5, Math.round(Number(body.monthlyAiQuota ?? pkgData?.monthlyAiQuota) || 0))
+    ),
+    unlimitedAi: Boolean(body.unlimitedAi ?? pkgData?.unlimitedAi),
+    allowedFrameworks: allowedFrameworks.length > 0 ? allowedFrameworks : ["CBC", "OBC"],
+    allowedDocTypes,
+    allowWordExport: Boolean(body.allowWordExport ?? pkgData?.allowWordExport ?? true),
+    allowRecordsOfWork: Boolean(body.allowRecordsOfWork ?? pkgData?.allowRecordsOfWork ?? true),
+    grantedBy: String(body.grantedBy || adminEmail).slice(0, 200)
+  };
+  if (typeof body.lastPaymentId === "string" && body.lastPaymentId.trim()) {
+    payload.lastPaymentId = body.lastPaymentId.trim().slice(0, 128);
+  }
+  if (typeof body.notes === "string" && body.notes.trim()) {
+    payload.notes = body.notes.trim().slice(0, 500);
+  }
+  return payload;
 }
 function registerAppRoutes(app) {
   app.get("/api/auth/me", async (req, res) => {
@@ -1807,7 +1946,25 @@ function registerAppRoutes(app) {
     await appDb.deleteOwned("workLogs", id);
     res.json({ ok: true });
   });
-  app.get("/api/schools/:schoolId/members", requireAdmin, async (req, res) => {
+  app.get("/api/schools/:schoolId/members", requireAdmin, asyncHandler(async (req, res) => {
+    const scope = String(req.query.scope || "").toLowerCase();
+    if (scope === "all") {
+      const users = await appDb.listUsers();
+      res.json({
+        items: users.map((u) => ({
+          uid: u.uid,
+          schoolId: u.schoolId,
+          schoolName: u.schoolName,
+          displayName: u.teacherName,
+          email: u.email,
+          role: u.role,
+          status: "active",
+          createdAt: u.createdAt,
+          updatedAt: u.updatedAt
+        }))
+      });
+      return;
+    }
     const schoolId = sanitizeId(String(req.params.schoolId || req.appUser.schoolId), "school");
     const members = await appDb.listSchoolMembers(schoolId);
     res.json({
@@ -1822,72 +1979,86 @@ function registerAppRoutes(app) {
         updatedAt: m.updatedAt
       }))
     });
-  });
-  app.put("/api/schools/:schoolId/members/:memberUid", requireAdmin, async (req, res) => {
-    const schoolId = sanitizeId(String(req.params.schoolId || ""), "school");
-    const memberUid = String(req.params.memberUid || "");
+  }));
+  app.put("/api/schools/:schoolId/members/:memberUid", requireAdmin, asyncHandler(async (req, res) => {
+    const fallbackSchoolId = sanitizeId(String(req.params.schoolId || ""), "school");
+    const memberUid = String(req.params.memberUid || "").trim();
+    if (!memberUid) {
+      res.status(400).json({ error: "Valid user ID is required." });
+      return;
+    }
     const b = req.body ?? {};
     const role = b.role === "admin" ? "admin" : "teacher";
     const status = b.status === "inactive" ? "inactive" : "active";
     const existing = await appDb.findUserByUid(memberUid);
-    if (existing) {
-      await appDb.updateUserProfile(memberUid, { role });
+    if (!existing) {
+      res.status(404).json({ error: "User account not found." });
+      return;
     }
-    await appDb.upsertSchoolMember(schoolId, memberUid, {
+    const targetSchoolId = existing.schoolId || fallbackSchoolId;
+    await appDb.updateUserProfile(memberUid, { role });
+    await appDb.upsertSchoolMember(targetSchoolId, memberUid, {
       uid: memberUid,
-      schoolId,
-      displayName: existing?.teacherName || "Educator",
-      email: existing?.email || "",
+      schoolId: targetSchoolId,
+      displayName: existing.teacherName || "Educator",
+      email: existing.email || "",
       role,
       status
     });
     res.json({ ok: true });
-  });
-  app.post("/api/data/curriculum-mirror", requireAdmin, async (req, res) => {
+  }));
+  app.post("/api/data/curriculum-mirror", requireAdmin, asyncHandler(async (req, res) => {
     const b = req.body ?? {};
     const id = sanitizeId(String(b.id || ""), "cur");
     await appDb.upsertDoc("curriculumMirror", id, b);
     res.json({ ok: true });
-  });
-  app.get("/api/billing/packages", requireUser, async (_req, res) => {
+  }));
+  app.get("/api/billing/packages", requireUser, asyncHandler(async (_req, res) => {
     const items = await appDb.listDocs("packages");
     res.json({
       items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
     });
-  });
-  app.post("/api/billing/packages", requireAdmin, async (req, res) => {
+  }));
+  app.post("/api/billing/packages", requireAdmin, asyncHandler(async (req, res) => {
     const b = req.body ?? {};
-    const id = sanitizeId(String(b.id || b.name || "pkg"), "pkg");
-    const saved = await appDb.upsertDoc("packages", id, { ...b, id });
+    const name = String(b.name || "").trim();
+    if (!name) {
+      res.status(400).json({ error: "Package name is required." });
+      return;
+    }
+    const id = sanitizeId(String(b.id || name || "pkg"), "pkg");
+    const saved = await appDb.upsertDoc("packages", id, { ...b, id, name: name.slice(0, 120) });
     res.json({ item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt } });
-  });
-  app.post("/api/billing/packages/seed", requireAdmin, async (req, res) => {
-    const list = Array.isArray((req.body ?? {}).packages) ? req.body.packages : [];
+  }));
+  app.post("/api/billing/packages/seed", requireAdmin, asyncHandler(async (req, res) => {
+    const list = Array.isArray((req.body ?? {}).packages) ? req.body.packages.filter((p) => p && typeof p === "object") : [];
+    let count = 0;
     for (const pkg of list.slice(0, 30)) {
       const id = sanitizeId(String(pkg.id || pkg.name || "pkg"), "pkg");
       await appDb.upsertDoc("packages", id, { ...pkg, id });
+      count++;
     }
-    res.json({ count: list.length });
-  });
-  app.delete("/api/billing/packages/:id", requireAdmin, async (req, res) => {
+    res.json({ count });
+  }));
+  app.delete("/api/billing/packages/:id", requireAdmin, asyncHandler(async (req, res) => {
     await appDb.deleteDoc("packages", sanitizeId(String(req.params.id || ""), "pkg"));
     res.json({ ok: true });
-  });
-  app.get("/api/billing/config", requireUser, async (_req, res) => {
+  }));
+  app.get("/api/billing/config", requireUser, asyncHandler(async (_req, res) => {
     const doc = await appDb.getDoc("billingConfig", "default");
     res.json({ item: doc ? { ...doc.data, id: "default", updatedAt: doc.updatedAt } : null });
-  });
-  app.put("/api/billing/config", requireAdmin, async (req, res) => {
+  }));
+  app.put("/api/billing/config", requireAdmin, asyncHandler(async (req, res) => {
     const b = req.body ?? {};
     const saved = await appDb.upsertDoc("billingConfig", "default", { ...b, id: "default" });
     setRequirePaidAccess(Boolean(b.requirePaidAccess));
     res.json({ item: { ...saved.data, id: "default", updatedAt: saved.updatedAt } });
-  });
-  app.get("/api/billing/my-subscription", requireUser, async (req, res) => {
+  }));
+  app.get("/api/billing/my-subscription", requireUser, asyncHandler(async (req, res) => {
     const doc = await appDb.getDoc("subscriptions", req.appUser.uid);
     res.json({ item: doc ? { ...doc.data, uid: doc.id, createdAt: doc.createdAt, updatedAt: doc.updatedAt } : null });
-  });
-  app.get("/api/billing/subscribers", requireAdmin, async (_req, res) => {
+  }));
+  app.get("/api/billing/subscribers", requireAdmin, asyncHandler(async (_req, res) => {
     const users = await appDb.listUsers();
     res.json({
       items: users.map((u) => ({
@@ -1896,42 +2067,70 @@ function registerAppRoutes(app) {
         teacherName: u.teacherName,
         role: u.role,
         schoolId: u.schoolId,
-        schoolName: u.schoolName
+        schoolName: u.schoolName,
+        createdAt: u.createdAt,
+        updatedAt: u.updatedAt
       }))
     });
-  });
-  app.get("/api/billing/subscriptions", requireAdmin, async (_req, res) => {
+  }));
+  app.get("/api/billing/subscriptions", requireAdmin, asyncHandler(async (_req, res) => {
     const items = await appDb.listDocs("subscriptions");
     res.json({
       items: items.map((d) => ({ ...d.data, uid: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
     });
-  });
-  app.put("/api/billing/subscriptions/:uid", requireAdmin, async (req, res) => {
-    const uid = String(req.params.uid || "");
+  }));
+  app.put("/api/billing/subscriptions/:uid", requireAdmin, asyncHandler(async (req, res) => {
+    const rawUid = String(req.params.uid || "").trim();
+    if (!rawUid || rawUid.length > 96) {
+      res.status(400).json({ error: "Valid subscriber user ID is required." });
+      return;
+    }
     const b = req.body ?? {};
-    const saved = await appDb.upsertDoc("subscriptions", uid, { ...b, uid });
-    syncServerSubscription(toSubSnapshot(uid, saved.data));
-    res.json({ item: { ...saved.data, uid, createdAt: saved.createdAt, updatedAt: saved.updatedAt } });
-  });
-  app.delete("/api/billing/subscriptions/:uid", requireAdmin, async (req, res) => {
-    const uid = String(req.params.uid || "");
+    const targetUser = await appDb.findUserByUid(rawUid);
+    const pkgId = typeof b.packageId === "string" ? b.packageId.trim() : "";
+    const pkgDoc = pkgId ? await appDb.getDoc("packages", pkgId) : null;
+    if (!targetUser && !b.email && !pkgDoc) {
+      res.status(404).json({ error: "Subscriber account not found." });
+      return;
+    }
+    const payload = buildSubscriptionPayload({
+      uid: rawUid,
+      body: b,
+      user: targetUser,
+      pkgData: pkgDoc?.data ?? null,
+      adminEmail: req.appUser.email
+    });
+    const saved = await appDb.upsertDoc("subscriptions", rawUid, payload);
+    safeSyncServerSubscription(rawUid, saved.data);
+    res.json({ item: { ...saved.data, uid: rawUid, createdAt: saved.createdAt, updatedAt: saved.updatedAt } });
+  }));
+  app.delete("/api/billing/subscriptions/:uid", requireAdmin, asyncHandler(async (req, res) => {
+    const uid = String(req.params.uid || "").trim();
+    if (!uid || uid.length > 96) {
+      res.status(400).json({ error: "Valid subscriber user ID is required." });
+      return;
+    }
     await appDb.deleteDoc("subscriptions", uid);
-    removeServerSubscription(uid);
+    try {
+      removeServerSubscription(uid);
+    } catch (err) {
+      console.warn("Warning: failed to remove subscription from billing-gate:", err);
+    }
     res.json({ ok: true });
-  });
-  app.get("/api/billing/payments/mine", requireUser, async (req, res) => {
+  }));
+  app.get("/api/billing/payments/mine", requireUser, asyncHandler(async (req, res) => {
     const items = await appDb.listPayments(req.appUser.uid);
     res.json({
       items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
     });
-  });
-  app.get("/api/billing/payments", requireAdmin, async (_req, res) => {
+  }));
+  app.get("/api/billing/payments", requireAdmin, asyncHandler(async (_req, res) => {
     const items = await appDb.listPayments();
     res.json({
       items: items.map((d) => ({ ...d.data, id: d.id, createdAt: d.createdAt, updatedAt: d.updatedAt }))
     });
-  });
-  app.post("/api/billing/payments", requireUser, async (req, res) => {
+  }));
+  app.post("/api/billing/payments", requireUser, asyncHandler(async (req, res) => {
     const user = req.appUser;
     const b = req.body ?? {};
     const id = makeId("pay");
@@ -1970,8 +2169,8 @@ function registerAppRoutes(app) {
     res.status(201).json({
       item: { ...saved.data, id: saved.id, createdAt: saved.createdAt, updatedAt: saved.updatedAt }
     });
-  });
-  app.post("/api/billing/payments/:id/approve", requireAdmin, async (req, res) => {
+  }));
+  app.post("/api/billing/payments/:id/approve", requireAdmin, asyncHandler(async (req, res) => {
     const id = String(req.params.id || "");
     const existing = await appDb.getPayment(id);
     if (!existing) {
@@ -1998,12 +2197,12 @@ function registerAppRoutes(app) {
       const subUid = String(subData.uid || existing.userId || existing.data.userId || "");
       if (subUid) {
         const savedSub = await appDb.upsertDoc("subscriptions", subUid, { ...subData, uid: subUid });
-        syncServerSubscription(toSubSnapshot(subUid, savedSub.data));
+        safeSyncServerSubscription(subUid, savedSub.data);
       }
     }
     res.json({ ok: true });
-  });
-  app.post("/api/billing/payments/:id/reject", requireAdmin, async (req, res) => {
+  }));
+  app.post("/api/billing/payments/:id/reject", requireAdmin, asyncHandler(async (req, res) => {
     const id = String(req.params.id || "");
     const existing = await appDb.getPayment(id);
     if (!existing) {
@@ -2024,8 +2223,8 @@ function registerAppRoutes(app) {
       }
     });
     res.json({ ok: true });
-  });
-  app.post("/api/billing/usage", requireUser, async (req, res) => {
+  }));
+  app.post("/api/billing/usage", requireUser, asyncHandler(async (req, res) => {
     const user = req.appUser;
     const b = req.body ?? {};
     const periodKey = currentPeriodKey();
@@ -2042,11 +2241,11 @@ function registerAppRoutes(app) {
       }
     });
     res.json({ ok: true });
-  });
-  app.get("/api/billing/usage/count", requireUser, async (req, res) => {
+  }));
+  app.get("/api/billing/usage/count", requireUser, asyncHandler(async (req, res) => {
     const count = await appDb.countUsage(req.appUser.uid, currentPeriodKey());
     res.json({ count });
-  });
+  }));
   app.get("/api/settings/document-orientations", async (_req, res) => {
     try {
       const doc = await appDb.getDoc("billingConfig", "document_orientations");
@@ -4797,14 +4996,26 @@ var UPLOAD_DIR = path4.resolve(APP_ROOT, "uploads", "curriculum");
 var SESSION_TTL_MS2 = 12 * 60 * 60 * 1e3;
 var sessions = /* @__PURE__ */ new Map();
 function ensureDirs() {
-  fs3.mkdirSync(DATA_DIR2, { recursive: true });
-  fs3.mkdirSync(UPLOAD_DIR, { recursive: true });
+  try {
+    fs3.mkdirSync(DATA_DIR2, { recursive: true });
+  } catch (err) {
+    console.warn("Warning: could not create curriculum data directory:", err);
+  }
+  try {
+    fs3.mkdirSync(UPLOAD_DIR, { recursive: true });
+  } catch (err) {
+    console.warn("Warning: could not create curriculum uploads directory:", err);
+  }
 }
 function atomicWriteJson(targetPath, data) {
-  ensureDirs();
-  const tmpPath = `${targetPath}.${crypto4.randomBytes(6).toString("hex")}.tmp`;
-  fs3.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs3.renameSync(tmpPath, targetPath);
+  try {
+    ensureDirs();
+    const tmpPath = `${targetPath}.${crypto4.randomBytes(6).toString("hex")}.tmp`;
+    fs3.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs3.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    console.error(`Warning: could not write ${path4.basename(targetPath)}:`, err);
+  }
 }
 function slug(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
@@ -6347,7 +6558,6 @@ function revokeAdminToken(authHeader) {
 
 // server/documentExtractor.ts
 import mammoth from "mammoth";
-import ExcelJS from "exceljs";
 import { extractText as extractPdfText } from "unpdf";
 var CHUNK_SIZE_CHARS = 42e3;
 var CHUNK_OVERLAP_CHARS = 1800;
@@ -6607,7 +6817,9 @@ function excelCellToText(value) {
   return "";
 }
 async function parseSpreadsheetBuffer(buffer, filename, hints) {
-  const wb = new ExcelJS.Workbook();
+  const excelModule = await import("exceljs");
+  const ExcelJSLib = excelModule.default ?? excelModule;
+  const wb = new ExcelJSLib.Workbook();
   const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
   await wb.xlsx.load(arrayBuffer);
   const textParts = [];
@@ -7219,13 +7431,21 @@ import path5 from "path";
 var DATA_DIR3 = path5.resolve(APP_ROOT, "data");
 var PLANNING_DB_PATH = path5.join(DATA_DIR3, "planning-db.json");
 function ensureDir() {
-  fs4.mkdirSync(DATA_DIR3, { recursive: true });
+  try {
+    fs4.mkdirSync(DATA_DIR3, { recursive: true });
+  } catch (err) {
+    console.warn("Warning: could not create planning data directory:", err);
+  }
 }
 function atomicWriteJson2(targetPath, data) {
-  ensureDir();
-  const tmpPath = `${targetPath}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
-  fs4.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs4.renameSync(tmpPath, targetPath);
+  try {
+    ensureDir();
+    const tmpPath = `${targetPath}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
+    fs4.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs4.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    console.error(`Warning: could not write ${path5.basename(targetPath)}:`, err);
+  }
 }
 function deriveTitle(doc) {
   if (doc.kind === "individual_work_plan") {
@@ -8632,6 +8852,7 @@ async function startServer() {
     const aiConfigured = Boolean(getAiClient());
     const distFound = Boolean(resolveFrontendDir());
     const dbError = appDb.getInitError();
+    const dbErrorCode = appDb.getInitErrorCode();
     res.json({
       ok: true,
       app: "Luta Plan",
@@ -8640,7 +8861,10 @@ async function startServer() {
       distFound,
       dbMode: appDb.getMode(),
       dbReady: appDb.isReady(),
-      ...dbError ? { dbNotice: "MySQL unavailable, using local JSON fallback." } : {},
+      ...dbError ? {
+        dbNotice: "MySQL unavailable, using local JSON fallback.",
+        ...dbErrorCode ? { dbErrorCode } : {}
+      } : {},
       curriculumStats: curriculumDb.getStats()
     });
   });
@@ -10069,6 +10293,22 @@ ${JSON.stringify(docForPrompt)}`,
     }
     res.json({ ok: true, received: true, autoActivated, activatedUid });
   });
+  app.use((err, req, res, next) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    console.error(`Unhandled server error [${req.method} ${req.originalUrl}]:`, err);
+    const status = typeof err?.status === "number" ? err.status : 500;
+    const msg = err instanceof Error && err.message ? err.message : "Unexpected server error.";
+    if (req.path.startsWith("/api/")) {
+      res.status(status >= 400 && status < 600 ? status : 500).json({ error: msg });
+      return;
+    }
+    res.status(status >= 400 && status < 600 ? status : 500).type("html").send(
+      '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>Luta Plan encountered an unexpected error</h2><p>Please refresh the page or contact your administrator.</p></body></html>'
+    );
+  });
   const isCompiledServer = path6.extname(__filename) === ".js" || path6.extname(__filename) === ".mjs";
   const serveStaticProd = process.env.NODE_ENV === "production" || isCompiledServer && process.env.NODE_ENV !== "development";
   const disableHmr = process.env.DISABLE_HMR === "true";
@@ -10114,7 +10354,14 @@ ${JSON.stringify(docForPrompt)}`,
           return;
         }
         res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-        res.sendFile(path6.join(distPath, "index.html"));
+        res.sendFile(path6.join(distPath, "index.html"), (err) => {
+          if (err && !res.headersSent) {
+            console.error("Failed to serve frontend index.html:", err);
+            res.status(503).type("html").send(
+              '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>Luta Plan frontend temporarily unavailable</h2><p>Could not read <code>index.html</code> from the built frontend directory. Check file permissions for <code>web/</code> or <code>dist/</code>.</p></body></html>'
+            );
+          }
+        });
       });
     } else {
       console.error("Production frontend build (web/ or dist/) not found next to server.js.");
@@ -10132,7 +10379,10 @@ ${JSON.stringify(docForPrompt)}`,
   const onListening = () => {
     console.log(`Luta Plan server listening on ${PORT}`);
   };
-  const httpServer = typeof PORT === "string" ? app.listen(PORT, onListening) : app.listen(PORT, "0.0.0.0", onListening);
+  const isManagedEnv = Boolean(
+    process.env.PASSENGER_APP_ENV || process.env.LSNODE_SOCKET || process.env.LSNODE_ROOT
+  );
+  const httpServer = typeof PORT === "string" || isManagedEnv ? app.listen(PORT, onListening) : app.listen(PORT, "0.0.0.0", onListening);
   httpServer.keepAliveTimeout = 65e3;
   httpServer.headersTimeout = 66e3;
   const shutdown = (signal) => {
@@ -10151,6 +10401,9 @@ ${JSON.stringify(docForPrompt)}`,
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
 }
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", reason);
+});
 startServer().catch((err) => {
   console.error("Failed to start Luta Plan server:", err);
   process.exit(1);

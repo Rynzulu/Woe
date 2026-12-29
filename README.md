@@ -11,7 +11,7 @@ This folder contains the pre-built production app. No `vite build` step is neede
 4. In **Imbra iPanel -> Websites -> Add Website -> Node.js**:
    - Select **Use an Existing Domain** (`plan.ryntechbols.online`).
    - Node.js version: **20 or 22 LTS**.
-   - Entry Point: **`server.js`** (or `index.js` / `app.cjs`).
+   - Entry Point: **`server.cjs`** (or `app.cjs` / `server.js` / `index.js`).
 5. Connect/pull your GitHub repo into that website root folder (remove any default Imbra `index.html`/`index.php`).
 6. Set Environment Variables in the Node.js settings:
    - `NODE_ENV=production`
