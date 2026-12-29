@@ -1253,7 +1253,12 @@ function parseCookies(cookieHeader) {
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
   return out;
 }
@@ -1471,7 +1476,11 @@ function registerAppRoutes(app) {
           defaultGirls: Math.max(0, Math.min(500, Math.round(Number(b.defaultGirls ?? user.profileJson.defaultGirls ?? 0)))),
           academicYear: String(b.academicYear ?? user.profileJson.academicYear ?? "2026").slice(0, 20),
           currentTerm: String(b.currentTerm ?? user.profileJson.currentTerm ?? "Term 1").slice(0, 20),
-          ...typeof b.schoolLogoDataUrl === "string" ? { schoolLogoDataUrl: b.schoolLogoDataUrl.slice(0, 45e4) } : {},
+          ...typeof b.schoolLogoDataUrl === "string" ? {
+            schoolLogoDataUrl: b.schoolLogoDataUrl.trim() === "" ? "" : b.schoolLogoDataUrl.trim().length <= 45e4 && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(
+              b.schoolLogoDataUrl.trim()
+            ) ? b.schoolLogoDataUrl.trim() : String(user.profileJson.schoolLogoDataUrl ?? "")
+          } : {},
           ...b.showSchoolLogo !== void 0 ? { showSchoolLogo: Boolean(b.showSchoolLogo) } : {}
         }
       });
@@ -1913,17 +1922,34 @@ function registerAppRoutes(app) {
     const b = req.body ?? {};
     const id = makeId("pay");
     const schoolId = sanitizeId(String(b.schoolId || user.schoolId), "default-school");
+    const amountRaw = Number(b.amountZmw);
+    const amountZmw = Number.isFinite(amountRaw) ? Math.max(0, Math.min(1e6, amountRaw)) : 0;
+    const teacherCountRaw = Math.round(Number(b.teacherCount));
+    const teacherCount = Number.isFinite(teacherCountRaw) ? Math.max(1, Math.min(5e3, teacherCountRaw)) : 1;
+    const allowedProviders = ["mtn", "airtel", "zamtel", "bank"];
+    const providerRaw = String(b.provider || "mtn").trim().toLowerCase();
+    const provider = allowedProviders.includes(providerRaw) ? providerRaw : "mtn";
     const saved = await appDb.upsertPayment({
       id,
       userId: user.uid,
       schoolId,
       data: {
-        ...b,
         id,
         userId: user.uid,
         userEmail: user.email,
         userName: String(b.userName || user.teacherName).slice(0, 150),
         schoolId,
+        schoolName: String(b.schoolName || user.schoolName || "").slice(0, 200),
+        packageId: String(b.packageId || "").slice(0, 100),
+        packageName: String(b.packageName || "Plan").slice(0, 150),
+        planType: b.planType === "school" ? "school" : "individual",
+        teacherCount,
+        amountZmw,
+        currency: "ZMW",
+        provider,
+        payerPhone: String(b.payerPhone || "").slice(0, 40),
+        transactionRef: String(b.transactionRef || "").slice(0, 120),
+        smsExcerpt: String(b.smsExcerpt || "").slice(0, 600),
         status: "pending"
       }
     });
@@ -4697,6 +4723,57 @@ function splitTopicWithSubtopics(topicTitle, subtopics) {
   }));
 }
 
+// src/utils/gradeNormalize.ts
+function normalizeGradeLabel(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return null;
+  const low = clean.toLowerCase().replace(/\s+/g, " ");
+  const exact = ZAMBIAN_GRADES.find((g) => g.label.toLowerCase() === low);
+  if (exact) return exact.label;
+  if (/\b(?:ece|early childhood|pre[- ]?school|nursery|baby class|middle class|reception)\b/.test(low)) {
+    return "ECE (3\u20135 Years)";
+  }
+  const formMatch = low.match(/\bform\s*(?:one|1|two|2|three|3|four|4|five|5|six|6)\b/);
+  if (formMatch) {
+    const wordMap = {
+      one: 1,
+      two: 2,
+      three: 3,
+      four: 4,
+      five: 5,
+      six: 6
+    };
+    const rawNum = formMatch[0].replace(/^form\s*/i, "");
+    const num = wordMap[rawNum] ?? Number(rawNum);
+    const found = ZAMBIAN_GRADES.find(
+      (g) => g.label.toLowerCase().startsWith(`form ${num}`)
+    );
+    if (found) return found.label;
+  }
+  const gradeMatch = low.match(/\b(?:grade|gr\.?|std\.?|g)\s*(\d{1,2})\b/);
+  if (gradeMatch) {
+    const num = Number(gradeMatch[1]);
+    if (num >= 1 && num <= 12) {
+      const found = ZAMBIAN_GRADES.find((g) => {
+        const m = g.label.toLowerCase().match(/grade\s*(\d{1,2})/);
+        return m && Number(m[1]) === num;
+      });
+      if (found) return found.label;
+    }
+  }
+  return null;
+}
+function gradesMatch(a, b) {
+  const cleanA = String(a ?? "").trim();
+  const cleanB = String(b ?? "").trim();
+  if (!cleanA || !cleanB) return false;
+  if (cleanA.toLowerCase() === cleanB.toLowerCase()) return true;
+  const normA = normalizeGradeLabel(cleanA);
+  const normB = normalizeGradeLabel(cleanB);
+  if (normA && normB) return normA === normB;
+  return false;
+}
+
 // server/curriculumDb.ts
 var DATA_DIR2 = path4.resolve(APP_ROOT, "data");
 var DB_PATH = path4.join(DATA_DIR2, "curriculum-db.json");
@@ -4961,15 +5038,11 @@ var CurriculumDatabase = class {
     const targetLevel = grade ? inferEducationLevel(grade) : null;
     const levelKey = targetLevel === "ECE" ? "Primary" : targetLevel === "Primary" || targetLevel === "Junior Secondary" || targetLevel === "Senior Secondary" ? targetLevel : null;
     const exactCounts = /* @__PURE__ */ new Map();
-    const levelCounts = /* @__PURE__ */ new Map();
     for (const r of pub) {
       const expandedNames = this.expandLegacySubject(r.subject);
       for (const name of expandedNames) {
-        if (grade && r.grade === grade) {
+        if (!grade || gradesMatch(r.grade, grade)) {
           exactCounts.set(name, (exactCounts.get(name) ?? 0) + 1);
-        }
-        if (!targetLevel || r.educationLevel === targetLevel) {
-          levelCounts.set(name, (levelCounts.get(name) ?? 0) + 1);
         }
       }
     }
@@ -4982,17 +5055,21 @@ var CurriculumDatabase = class {
     );
     const subjectSet = new Set(baseSubjects);
     for (const r of pub) {
-      if (!grade || r.grade === grade || r.educationLevel === targetLevel) {
+      if (!grade || gradesMatch(r.grade, grade)) {
         for (const name of this.expandLegacySubject(r.subject)) {
           subjectSet.add(name);
         }
       }
     }
-    return Array.from(subjectSet).map((name) => ({
-      name,
-      exactGradeCount: exactCounts.get(name) ?? 0,
-      topicCount: exactCounts.get(name) || levelCounts.get(name) || 0
-    }));
+    return Array.from(subjectSet).map((name) => {
+      const exact = exactCounts.get(name) ?? 0;
+      return {
+        name,
+        exactGradeCount: exact,
+        // Never mislead teachers by displaying counts from other grades
+        topicCount: exact
+      };
+    });
   }
   expandRecordTopics(rec) {
     const parts = splitTopicWithSubtopics(rec.topic, rec.subtopics);
@@ -5032,7 +5109,7 @@ var CurriculumDatabase = class {
       (r) => (!params.framework || r.framework === params.framework) && this.subjectMatchesFilter(r.subject, params.subject)
     ).flatMap((r) => this.expandRecordTopics(r)).filter((r) => matchesQuery(r));
     const exactSeen = /* @__PURE__ */ new Set();
-    const exact = bySubject.filter((r) => r.grade === params.grade).sort(compareTopicCode).filter((r) => {
+    const exact = bySubject.filter((r) => gradesMatch(r.grade, params.grade)).sort(compareTopicCode).filter((r) => {
       const key = normalizeTitle(r.topic);
       if (!key || exactSeen.has(key)) return false;
       exactSeen.add(key);
@@ -5040,12 +5117,46 @@ var CurriculumDatabase = class {
     }).map((r) => ({ ...r, matchScope: "exact_grade" }));
     const seenKeys = new Set(exactSeen);
     const levelShared = params.includeFallbackLevel === true ? bySubject.filter(
-      (r) => r.grade !== params.grade && r.educationLevel === targetLevel && !seenKeys.has(normalizeTitle(r.topic))
+      (r) => !gradesMatch(r.grade, params.grade) && r.educationLevel === targetLevel && !seenKeys.has(normalizeTitle(r.topic))
     ).sort(compareTopicCode).map((r) => {
       seenKeys.add(normalizeTitle(r.topic));
       return { ...r, matchScope: "level_shared" };
     }) : [];
     return [...exact, ...levelShared];
+  }
+  getSelectionDiagnostics(params) {
+    const otherFw = params.framework === "CBC" ? "OBC" : params.framework === "OBC" ? "CBC" : void 0;
+    let exactPublishedCount = 0;
+    let draftCount = 0;
+    let otherFrameworkCount = 0;
+    const otherGradeCounts = /* @__PURE__ */ new Map();
+    for (const r of this.data.records) {
+      if (!this.subjectMatchesFilter(r.subject, params.subject)) continue;
+      const isExactGrade = gradesMatch(r.grade, params.grade);
+      const isPublishedActive = r.status === "published" && r.isActive !== false;
+      if (params.framework && r.framework === params.framework) {
+        if (isExactGrade) {
+          if (isPublishedActive) exactPublishedCount++;
+          else if (r.status === "draft" || r.status === "approved") draftCount++;
+        } else if (isPublishedActive) {
+          const label = normalizeGradeLabel(r.grade) ?? r.grade;
+          otherGradeCounts.set(label, (otherGradeCounts.get(label) ?? 0) + 1);
+        }
+      } else if (otherFw && r.framework === otherFw && isExactGrade && isPublishedActive) {
+        otherFrameworkCount++;
+      } else if (!params.framework && isExactGrade) {
+        if (isPublishedActive) exactPublishedCount++;
+        else if (r.status === "draft" || r.status === "approved") draftCount++;
+      }
+    }
+    const otherGradesWithSubject = Array.from(otherGradeCounts.entries()).map(([grade, count]) => ({ grade, count })).sort((a, b) => b.count - a.count).slice(0, 6);
+    return {
+      exactPublishedCount,
+      draftCount,
+      otherFrameworkCount,
+      otherFramework: otherFw,
+      otherGradesWithSubject
+    };
   }
   getSubtopics(params) {
     const q = (params.q ?? "").trim().toLowerCase();
@@ -5236,7 +5347,7 @@ var CurriculumDatabase = class {
         return false;
       }
       if (filter?.framework && r.framework !== filter.framework) return false;
-      if (filter?.grade && r.grade !== filter.grade) return false;
+      if (filter?.grade && !gradesMatch(r.grade, filter.grade)) return false;
       if (filter?.subject && r.subject.toLowerCase() !== filter.subject.toLowerCase()) {
         return false;
       }
@@ -5255,10 +5366,12 @@ var CurriculumDatabase = class {
     const created = [];
     let duplicateCount = 0;
     for (const item of items) {
+      const normalizedGrade = item.grade && item.grade.trim() ? normalizeGradeLabel(item.grade) ?? item.grade.trim() : "Needs Grade Review";
+      const gradeNeedsReview = normalizedGrade === "Needs Grade Review";
       const id = `cur-${slug(item.subject)}-${crypto4.randomBytes(4).toString("hex")}`;
       const dup = this.findDuplicate({
         framework: item.framework,
-        grade: item.grade,
+        grade: normalizedGrade,
         subject: item.subject,
         topicCode: item.topicCode,
         topic: item.topic
@@ -5287,8 +5400,8 @@ var CurriculumDatabase = class {
       const rec = {
         id,
         framework: item.framework,
-        educationLevel: item.educationLevel ?? inferEducationLevel(item.grade),
-        grade: item.grade,
+        educationLevel: gradeNeedsReview ? "Primary" : item.educationLevel ?? inferEducationLevel(normalizedGrade),
+        grade: normalizedGrade,
         subject: item.subject,
         term: item.term,
         topicCode: item.topicCode || "",
@@ -5303,7 +5416,7 @@ var CurriculumDatabase = class {
         sourceProvenance: "uploaded_official",
         status: "draft",
         duplicateOfId: dup?.recordId,
-        duplicateReason: dup?.reason,
+        duplicateReason: dup?.reason ?? (gradeNeedsReview ? "No exact grade/form heading was detected \u2014 assign the grade before publishing." : void 0),
         createdAt: now,
         updatedAt: now
       };
@@ -5602,6 +5715,30 @@ var CurriculumDatabase = class {
     );
     this.save();
     return true;
+  }
+  deleteDocument(sourceDocumentId) {
+    const doc = this.data.documents.find((d) => d.id === sourceDocumentId) ?? null;
+    const beforeCount = this.data.records.length;
+    this.data.records = this.data.records.filter((r) => r.sourceDocumentId !== sourceDocumentId);
+    const removedRecordsCount = beforeCount - this.data.records.length;
+    if (!doc && removedRecordsCount === 0) {
+      return null;
+    }
+    if (doc) {
+      this.data.documents = this.data.documents.filter((d) => d.id !== sourceDocumentId);
+    }
+    this.data.version = (this.data.version || 1) + 1;
+    this.recordAudit(
+      "delete",
+      `Deleted entire source document "${doc?.originalFilename || sourceDocumentId}" and ${removedRecordsCount} linked topic record(s).`,
+      { documentId: sourceDocumentId }
+    );
+    this.save();
+    return {
+      deletedDoc: doc,
+      removedRecordsCount,
+      storedFilename: doc?.storedFilename || ""
+    };
   }
   getHistory(limit = 100) {
     return (this.data.history ?? []).slice(0, limit);
@@ -6016,7 +6153,8 @@ var CurriculumDatabase = class {
     let skippedDuplicates = 0;
     for (const item of params.items) {
       const topic = item.topic.trim();
-      const grade = item.grade.trim();
+      const gradeRaw = item.grade.trim();
+      const grade = normalizeGradeLabel(gradeRaw) ?? gradeRaw;
       const subject = item.subject.trim();
       if (!topic || !grade || !subject) continue;
       const dup = this.findDuplicate({
@@ -6055,7 +6193,7 @@ var CurriculumDatabase = class {
         topicCode: item.topicCode || "",
         topic,
         subtopics,
-        competences: [],
+        competences: Array.isArray(item.competences) ? item.competences.map((c) => String(c || "").trim()).filter(Boolean) : [],
         values: [],
         crossCuttingIssues: [],
         recommendedAids: [],
@@ -6195,7 +6333,7 @@ function revokeAdminToken(authHeader) {
 
 // server/documentExtractor.ts
 import mammoth from "mammoth";
-import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
 import { extractText as extractPdfText } from "unpdf";
 var CHUNK_SIZE_CHARS = 42e3;
 var CHUNK_OVERLAP_CHARS = 1800;
@@ -6362,45 +6500,6 @@ function splitTextIntoChunks(text) {
   return chunks;
 }
 var CANONICAL_GRADES = ZAMBIAN_GRADES.map((g) => g.label);
-function normalizeGradeLabel(raw) {
-  const clean = String(raw ?? "").trim();
-  if (!clean) return null;
-  const low = clean.toLowerCase().replace(/\s+/g, " ");
-  const exact = ZAMBIAN_GRADES.find((g) => g.label.toLowerCase() === low);
-  if (exact) return exact.label;
-  if (/\b(?:ece|early childhood|pre[- ]?school|nursery|baby class|middle class|reception)\b/.test(low)) {
-    return "ECE (3\u20135 Years)";
-  }
-  const formMatch = low.match(/\bform\s*(?:one|1|two|2|three|3|four|4|five|5|six|6)\b/);
-  if (formMatch) {
-    const wordMap = {
-      one: 1,
-      two: 2,
-      three: 3,
-      four: 4,
-      five: 5,
-      six: 6
-    };
-    const rawNum = formMatch[0].replace(/^form\s*/i, "");
-    const num = wordMap[rawNum] ?? Number(rawNum);
-    const found = ZAMBIAN_GRADES.find(
-      (g) => g.label.toLowerCase().startsWith(`form ${num}`)
-    );
-    if (found) return found.label;
-  }
-  const gradeMatch = low.match(/\bgrade\s*(\d{1,2})\b/);
-  if (gradeMatch) {
-    const num = Number(gradeMatch[1]);
-    if (num >= 1 && num <= 12) {
-      const found = ZAMBIAN_GRADES.find((g) => {
-        const m = g.label.toLowerCase().match(/grade\s*(\d{1,2})/);
-        return m && Number(m[1]) === num;
-      });
-      if (found) return found.label;
-    }
-  }
-  return null;
-}
 function parseGradeSectionHeading(line) {
   const clean = line.replace(/\s+/g, " ").trim();
   if (clean.length < 3 || clean.length > 90) return null;
@@ -6443,7 +6542,7 @@ function summarizeGrades(records) {
 }
 function detectGrade(text, hint) {
   if (hint && hint.trim()) return normalizeGradeLabel(hint) ?? hint.trim();
-  return normalizeGradeLabel(text) ?? "Grade 5";
+  return normalizeGradeLabel(text) ?? "";
 }
 function detectSubject(text, hint) {
   if (hint && hint.trim()) return hint.trim();
@@ -6469,22 +6568,61 @@ function detectFramework(text, hint) {
   }
   return "CBC";
 }
-function parseSpreadsheetBuffer(buffer, filename, hints) {
-  const wb = XLSX.read(buffer, {
-    type: "buffer",
-    cellFormula: false,
-    cellHTML: false,
-    cellStyles: false
-  });
+function excelCellToText(value) {
+  if (value === null || value === void 0) return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value).trim();
+  }
+  if (value instanceof Date) {
+    return value.toISOString().slice(0, 10);
+  }
+  if (typeof value === "object") {
+    if ("richText" in value && Array.isArray(value.richText)) {
+      return value.richText.map((part) => part.text ?? "").join("").trim();
+    }
+    if ("result" in value && value.result !== void 0 && value.result !== null) {
+      return String(value.result).trim();
+    }
+    if ("text" in value && typeof value.text === "string") {
+      return value.text.trim();
+    }
+    if ("formula" in value) {
+      return "";
+    }
+  }
+  return "";
+}
+async function parseSpreadsheetBuffer(buffer, filename, hints) {
+  const wb = new ExcelJS.Workbook();
+  const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+  await wb.xlsx.load(arrayBuffer);
   const textParts = [];
   const grouped = /* @__PURE__ */ new Map();
-  for (const sheetName of wb.SheetNames) {
-    const sheet = wb.Sheets[sheetName];
-    if (!sheet) continue;
-    const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+  for (const worksheet of wb.worksheets) {
+    const sheetName = worksheet.name;
+    const rawRows = [];
+    worksheet.eachRow({ includeEmpty: false }, (row) => {
+      const cells = [];
+      const maxCol = Math.max(row.cellCount, 0);
+      for (let c = 1; c <= maxCol; c++) {
+        cells.push(excelCellToText(row.getCell(c).value));
+      }
+      if (cells.some((v) => v.length > 0)) {
+        rawRows.push(cells);
+      }
+    });
+    if (rawRows.length === 0) continue;
+    const headerRow = rawRows[0];
+    const headers = headerRow.map((h, idx) => h || `Column_${idx + 1}`);
+    const rows = rawRows.slice(1).map((cells) => {
+      const obj = {};
+      for (let i = 0; i < headers.length; i++) {
+        obj[headers[i]] = cells[i] ?? "";
+      }
+      return obj;
+    });
     if (rows.length === 0) continue;
     textParts.push(`SHEET: ${sheetName}`);
-    const headers = Object.keys(rows[0] ?? {});
     textParts.push(headers.join(" | "));
     const findCol = (patterns) => headers.find((h) => {
       const hl = h.toLowerCase();
@@ -6510,6 +6648,7 @@ function parseSpreadsheetBuffer(buffer, filename, hints) {
       const rawTopic = String(row[topicCol] ?? "").trim();
       if (!rawTopic) continue;
       const rowGrade = gradeCol && row[gradeCol] ? detectGrade(String(row[gradeCol]), hints.grade) : detectGrade(`${filename} ${sheetName}`, hints.grade);
+      const rowGradeUncertain = !rowGrade;
       const rowSubject = subjCol && row[subjCol] ? detectSubject(String(row[subjCol]), hints.subject) : detectSubject(`${filename} ${sheetName}`, hints.subject);
       const rowFw = fwCol && row[fwCol] ? detectFramework(String(row[fwCol]), hints.framework) : detectFramework(`${filename} ${sheetName}`, hints.framework);
       const codeFromCell = codeCol ? String(row[codeCol] ?? "").trim() : "";
@@ -6521,6 +6660,7 @@ function parseSpreadsheetBuffer(buffer, filename, hints) {
         draft = {
           framework: rowFw,
           grade: rowGrade,
+          gradeUncertain: rowGradeUncertain,
           subject: rowSubject,
           topicCode,
           topic: rawTopic,
@@ -6587,13 +6727,58 @@ ${text.slice(0, 3e3)}`, hints.subject);
   const drafts = [];
   let currentTopic = null;
   let currentSub = null;
+  let activeListSection = null;
+  const ensureCurrentSub = () => {
+    if (!currentTopic) return null;
+    if (!currentSub) {
+      currentSub = {
+        code: currentTopic.topicCode ? `${currentTopic.topicCode}.1` : "",
+        title: currentTopic.topic,
+        outcomes: []
+      };
+      currentTopic.subtopics.push(currentSub);
+    }
+    return currentSub;
+  };
+  const pushOutcomeText = (descRaw, code = "") => {
+    const sub = ensureCurrentSub();
+    if (!sub) return;
+    const desc = descRaw.replace(/^[-•*●▪]+\s*/, "").trim();
+    if (desc.length < 4) return;
+    if (!sub.outcomes.some((o) => o.description.toLowerCase() === desc.toLowerCase())) {
+      sub.outcomes.push({
+        code: code || (sub.code ? `${sub.code}.${sub.outcomes.length + 1}` : ""),
+        description: desc,
+        contentAreas: [],
+        skillsValues: [],
+        suggestedActivities: [],
+        assessmentGuidelines: []
+      });
+    }
+  };
+  const pushCompetenceText = (compRaw) => {
+    if (!currentTopic) return;
+    const comp = compRaw.replace(/^[-•*●▪]+\s*/, "").trim();
+    if (comp.length < 3) return;
+    const list = currentTopic.competences ?? [];
+    if (!list.some((c) => c.toLowerCase() === comp.toLowerCase())) {
+      currentTopic.competences = [...list, comp];
+    }
+    if (framework === "CBC") {
+      pushOutcomeText(comp);
+    }
+  };
+  const OUTCOME_HEADING_RE = /^(?:specific\s+(?:learning\s+)?outcomes?|learning\s+outcomes?|instructional\s+objectives?|specific\s+objectives?|objectives?|expected\s+standards?|outcomes?)\s*[:–-]?\s*(.*)$/i;
+  const COMPETENCE_HEADING_RE = /^(?:specific\s+competenc(?:e|ies)|core\s+competenc(?:e|ies)|competenc(?:e|ies))\s*[:–-]?\s*(.*)$/i;
+  const BULLET_LINE_RE = /^(?:[-•*●▪]+|\d+\)|[a-z]\))\s+(.{4,300})$/i;
   for (const line of lines) {
     const headingGrade = parseGradeSectionHeading(line);
     if (headingGrade) {
       currentGrade = headingGrade;
+      activeListSection = null;
       continue;
     }
-    const resolvedGrade = currentGrade || (!multiGrade ? hintGrade || "Grade 5" : "");
+    const resolvedGrade = currentGrade || (!multiGrade ? hintGrade || "" : "");
     const isGradeUncertain = !resolvedGrade;
     const labeledTopic = line.match(
       /^(?:TOPIC|UNIT|MODULE|STRAND|THEME)\s+(\d+(?:\.\d+)*)\s*[:–-]\s*(.{3,140})$/i
@@ -6615,6 +6800,7 @@ ${text.slice(0, 3e3)}`, hints.subject);
         sourceReference: `${filename} \u2014 Code ${labeledTopic[1]}`
       };
       currentSub = null;
+      activeListSection = null;
       continue;
     }
     const topicMatch = line.match(/^(\d+\.\d+)\s*[-–:]?\s*([A-Z][^\d].{2,120})$/);
@@ -6637,6 +6823,7 @@ ${text.slice(0, 3e3)}`, hints.subject);
           sourceReference: `${filename} \u2014 Code ${topicMatch[1]}`
         };
         currentSub = null;
+        activeListSection = null;
         continue;
       }
     }
@@ -6650,27 +6837,52 @@ ${text.slice(0, 3e3)}`, hints.subject);
           outcomes: []
         };
         currentTopic.subtopics.push(currentSub);
+        activeListSection = null;
         continue;
       }
     }
     const outMatch = line.match(/^(\d+\.\d+\.\d+\.\d+)\s*[-–:]?\s*(.{5,300})$/);
     if (outMatch && currentTopic) {
-      if (!currentSub) {
-        currentSub = {
-          code: currentTopic.topicCode ? `${currentTopic.topicCode}.1` : "",
-          title: currentTopic.topic,
-          outcomes: []
-        };
-        currentTopic.subtopics.push(currentSub);
+      pushOutcomeText(`${outMatch[1]} ${outMatch[2].trim()}`, outMatch[1]);
+      activeListSection = "outcome";
+      continue;
+    }
+    if (currentTopic) {
+      const compMatch = line.match(COMPETENCE_HEADING_RE);
+      if (compMatch) {
+        activeListSection = "competence";
+        const inlineVal = compMatch[1].trim();
+        if (inlineVal) pushCompetenceText(inlineVal);
+        continue;
       }
-      currentSub.outcomes.push({
-        code: outMatch[1],
-        description: `${outMatch[1]} ${outMatch[2].trim()}`,
-        contentAreas: [],
-        skillsValues: [],
-        suggestedActivities: [],
-        assessmentGuidelines: []
-      });
+      const objMatch = line.match(OUTCOME_HEADING_RE);
+      if (objMatch) {
+        activeListSection = "outcome";
+        const inlineVal = objMatch[1].trim();
+        if (inlineVal) pushOutcomeText(inlineVal);
+        continue;
+      }
+      if (activeListSection) {
+        const bulletMatch = line.match(BULLET_LINE_RE);
+        if (bulletMatch) {
+          if (activeListSection === "competence") {
+            pushCompetenceText(bulletMatch[1]);
+          } else {
+            pushOutcomeText(bulletMatch[1]);
+          }
+          continue;
+        }
+        if (/^(?:learners|pupils|students|identify|describe|explain|calculate|solve|demonstrate|compare|apply|analyse|analyze|classify|draw|write|read|state|list|construct|measure|evaluate)\b/i.test(
+          line
+        )) {
+          if (activeListSection === "competence") {
+            pushCompetenceText(line);
+          } else {
+            pushOutcomeText(line);
+          }
+          continue;
+        }
+      }
     }
   }
   if (currentTopic) drafts.push(currentTopic);
@@ -6770,7 +6982,7 @@ async function extractCurriculumFromUpload(params) {
       const result = await mammoth.extractRawText({ buffer });
       extractedText = (result.value || "").trim();
     } else if (ext === "xlsx") {
-      const parsed = parseSpreadsheetBuffer(buffer, originalFilename, hints);
+      const parsed = await parseSpreadsheetBuffer(buffer, originalFilename, hints);
       extractedText = parsed.text;
       xlsxStructured = parsed.structured;
     } else if (ext === "pdf") {
@@ -6815,7 +7027,8 @@ async function extractCurriculumFromUpload(params) {
     ].join("\n") : gradeHint ? `Focus grade: ${normalizeGradeLabel(gradeHint) ?? gradeHint} (skip other grades if this document covers multiple grades).` : `Preserve exact grade/form labels using ONLY canonical labels: ${canonicalGradesList}. If a topic has no identifiable grade/form, leave "grade" blank ("").`;
     const baseHeader = [
       `You are a Zambian Ministry of Education / Curriculum Development Centre (CDC) syllabus parser.`,
-      `Extract EVERY official curriculum topic, subtopic, code, competency/outcome, content area, skill/value, suggested activity, and assessment guideline explicitly present in the supplied document section ("${originalFilename}").`,
+      `Extract EVERY official curriculum topic, subtopic, code, objective, specific learning outcome, expected standard, specific competence, core competence, content area, skill/value, suggested activity, and assessment guideline explicitly present in the supplied document section ("${originalFilename}").`,
+      `OBJECTIVES & COMPETENCES RULE: For OBC documents, capture EVERY Objective and Specific Learning Outcome inside subtopics[].outcomes[].description (and key objectives in competences[] if listed at topic level). For CBC documents, capture EVERY Specific Competence and Expected Standard inside subtopics[].outcomes[].description AND list all Core/Specific Competences in competences[]. Never skip or drop objectives or competences.`,
       `CRITICAL: Do NOT stop early, summarize, or omit topics. NEVER invent, fabricate, or hallucinate topics, codes, or outcomes not present in the document. If a field is not stated, leave the array empty or string blank.`,
       frameworkHint ? `Framework: MUST use "${frameworkHint}".` : `Identify CBC or OBC from the document.`,
       gradeInstruction,
@@ -6851,6 +7064,7 @@ async function extractCurriculumFromUpload(params) {
           () => ai.interactions.create({
             model: modelName,
             store: false,
+            generation_config: { thinking_level: "low" },
             input: [
               {
                 type: "document",
@@ -6871,7 +7085,8 @@ async function extractCurriculumFromUpload(params) {
         );
         const rawText = (interaction.output_text ?? "").trim();
         if (rawText) {
-          const parsed = JSON.parse(rawText);
+          const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+          const parsed = JSON.parse(cleanedJson);
           const filenameGrade = normalizeGradeLabel(originalFilename);
           const merged = mergeDraftRecords(
             mapCleanRecords(parsed.records ?? [], extractAllGrades ? filenameGrade : null)
@@ -6905,6 +7120,7 @@ Carry-over active grade from previous section: "${activeGrade}" (use this until 
               () => ai.interactions.create({
                 model: modelName,
                 store: false,
+                generation_config: { thinking_level: "low" },
                 input: `${chunkHeader}
 
 Document text:
@@ -6918,7 +7134,8 @@ ${chunks[i]}`,
             );
             const rawText = (interaction.output_text ?? "").trim();
             if (rawText) {
-              const parsed = JSON.parse(rawText);
+              const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+              const parsed = JSON.parse(cleanedJson);
               const cleaned = mapCleanRecords(parsed.records ?? [], activeGrade);
               collected.push(...cleaned);
               const lastHeading = detectLastGradeHeading(chunks[i]);
@@ -7430,8 +7647,9 @@ var RAW_PORT = (process.env.PORT || "").trim();
 var PORT = RAW_PORT ? /^\d+$/.test(RAW_PORT) ? Number(RAW_PORT) : RAW_PORT : 3e3;
 var MODEL_NAME = "gemini-helium";
 async function verifyAppCaller(req) {
-  const { token } = extractSessionToken(req);
+  const { token, viaCookie } = extractSessionToken(req);
   if (!token) return null;
+  if (!verifyCsrfIfCookie(req, viaCookie)) return null;
   const user = await appDb.validateSession(token);
   if (!user) return null;
   return {
@@ -7440,6 +7658,15 @@ async function verifyAppCaller(req) {
     emailVerified: true,
     isAdmin: user.role === "admin"
   };
+}
+function stripJsonCodeFences(raw) {
+  return raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+}
+function getThinkingLevelForDocType(docType) {
+  if (docType === "scheme" || docType === "assessment" || docType === "individual_work_plan" || docType === "analysis_grid" || docType === "sba") {
+    return "medium";
+  }
+  return "low";
 }
 var ALLOWED_DOC_TYPES = [
   "individual_work_plan",
@@ -8281,6 +8508,22 @@ function handleGeminiError(res, err) {
     });
     return;
   }
+  if (low.includes("timeout") || low.includes("etimedout") || low.includes("econnreset") || err instanceof Error && err.name === "AbortError") {
+    res.status(504).json({
+      error: "The AI service took too long to respond. Please try generating again.",
+      code: "AI_TIMEOUT",
+      retryable: true
+    });
+    return;
+  }
+  if (err instanceof SyntaxError || low.includes("unexpected token") || low.includes("json")) {
+    res.status(502).json({
+      error: "The AI returned an incomplete or unreadable response. Please try generating again.",
+      code: "AI_INVALID_JSON",
+      retryable: true
+    });
+    return;
+  }
   res.status(500).json({ error: raw, code: "AI_ERROR" });
 }
 async function requireAuth(req, res, next) {
@@ -8434,8 +8677,13 @@ async function startServer() {
       q,
       includeFallbackLevel: req.query.includeFallback === "1"
     });
-    res.setHeader("Cache-Control", "public, max-age=10");
-    res.json({ items, total: items.length });
+    const diagnostics = curriculumDb.getSelectionDiagnostics({
+      framework: validFw,
+      grade,
+      subject
+    });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ items, total: items.length, diagnostics });
   });
   app.get("/api/curriculum/subtopics", (req, res) => {
     const rawIds = clampStr(req.query.topicIds, 12e3, "");
@@ -8574,52 +8822,86 @@ async function startServer() {
         res.status(400).json({ error: "Invalid upload destination path." });
         return;
       }
-      fs5.mkdirSync(UPLOAD_DIR, { recursive: true });
-      fs5.writeFileSync(resolvedTarget, file.buffer);
-      const fwRaw = clampStr(req.body?.frameworkHint, 10, "");
-      const frameworkHint = ALLOWED_FRAMEWORKS.includes(fwRaw) ? fwRaw : void 0;
-      const gradeHint = clampStr(req.body?.gradeHint, 80, "") || void 0;
-      const subjectHint = clampStr(req.body?.subjectHint, 100, "") || void 0;
-      const docId = `doc-${crypto6.randomBytes(6).toString("hex")}`;
-      const ai = getAiClient();
-      const extraction = await extractCurriculumFromUpload({
-        buffer: file.buffer,
-        originalFilename: safeOriginal,
-        mimeType: file.mimetype,
-        frameworkHint,
-        gradeHint,
-        subjectHint,
-        extractAllGrades: !gradeHint,
-        ai,
-        modelName: MODEL_NAME,
-        withRetry
-      });
-      const { records: createdDrafts, duplicateCount } = extraction.records.length > 0 ? curriculumDb.addDraftRecords(extraction.records, docId) : { records: [], duplicateCount: 0 };
-      const docMeta = {
-        id: docId,
-        originalFilename: safeOriginal,
-        storedFilename,
-        mimeType: file.mimetype,
-        sizeBytes: file.size,
-        frameworkHint,
-        gradeHint,
-        subjectHint,
-        extractionMethod: extraction.extractionMethod,
-        extractionStatus: extraction.extractionStatus,
-        extractionNotes: extraction.extractionNotes,
-        extractedCount: createdDrafts.length,
-        duplicateCount,
-        status: "pending_review",
-        uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        uploadedBy: "admin"
-      };
-      curriculumDb.addDocument(docMeta);
-      res.status(201).json({
-        document: docMeta,
-        drafts: createdDrafts,
-        duplicateCount,
-        stats: curriculumDb.getStats()
-      });
+      let docSaved = false;
+      try {
+        fs5.mkdirSync(UPLOAD_DIR, { recursive: true });
+        fs5.writeFileSync(resolvedTarget, file.buffer);
+        const fwRaw = clampStr(req.body?.frameworkHint, 10, "");
+        const frameworkHint = ALLOWED_FRAMEWORKS.includes(fwRaw) ? fwRaw : void 0;
+        const gradeHint = clampStr(req.body?.gradeHint, 80, "") || void 0;
+        const subjectHint = clampStr(req.body?.subjectHint, 100, "") || void 0;
+        const docId = `doc-${crypto6.randomBytes(6).toString("hex")}`;
+        const ai = getAiClient();
+        const extraction = await extractCurriculumFromUpload({
+          buffer: file.buffer,
+          originalFilename: safeOriginal,
+          mimeType: file.mimetype,
+          frameworkHint,
+          gradeHint,
+          subjectHint,
+          extractAllGrades: !gradeHint,
+          ai,
+          modelName: MODEL_NAME,
+          withRetry
+        });
+        const { records: createdDrafts, duplicateCount } = extraction.records.length > 0 ? curriculumDb.addDraftRecords(extraction.records, docId) : { records: [], duplicateCount: 0 };
+        const publishImmediately = String(req.body?.publishImmediately ?? "").toLowerCase() === "true" || req.body?.publishImmediately === "1";
+        let publishedImmediatelyCount = 0;
+        if (publishImmediately && createdDrafts.length > 0) {
+          for (const draft of createdDrafts) {
+            if (draft.grade !== "Needs Grade Review" && !draft.duplicateOfId) {
+              const approved = curriculumDb.approveRecord(draft.id);
+              if (approved) {
+                draft.status = "published";
+                publishedImmediatelyCount++;
+              }
+            }
+          }
+        }
+        const allPublished = createdDrafts.length > 0 && publishedImmediatelyCount === createdDrafts.length;
+        const docMeta = {
+          id: docId,
+          originalFilename: safeOriginal,
+          storedFilename,
+          mimeType: file.mimetype,
+          sizeBytes: file.size,
+          frameworkHint,
+          gradeHint,
+          subjectHint,
+          extractionMethod: extraction.extractionMethod,
+          extractionStatus: extraction.extractionStatus,
+          extractionNotes: extraction.extractionNotes,
+          extractedCount: createdDrafts.length,
+          duplicateCount,
+          status: allPublished ? "published" : "pending_review",
+          uploadedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          uploadedBy: "admin"
+        };
+        curriculumDb.addDocument(docMeta);
+        docSaved = true;
+        res.status(201).json({
+          document: docMeta,
+          drafts: createdDrafts,
+          duplicateCount,
+          publishedImmediatelyCount,
+          detectedGrades: extraction.detectedGrades ?? [],
+          gradeUncertainCount: extraction.gradeUncertainCount ?? 0,
+          stats: curriculumDb.getStats()
+        });
+      } catch (err) {
+        if (!docSaved) {
+          try {
+            if (fs5.existsSync(resolvedTarget)) {
+              fs5.unlinkSync(resolvedTarget);
+            }
+          } catch {
+          }
+        }
+        console.error("Curriculum upload failed:", err);
+        res.status(500).json({
+          error: err instanceof Error ? err.message : "Failed to process uploaded syllabus document. Please try again."
+        });
+      }
     }
   );
   app.post("/api/admin/curriculum/records", requireAdmin2, (req, res) => {
@@ -8688,7 +8970,27 @@ async function startServer() {
       topicCode: typeof body.topicCode === "string" ? clampStr(body.topicCode, 40) : void 0,
       topic: typeof body.topic === "string" ? clampStr(body.topic, 180) : void 0,
       sourceReference: typeof body.sourceReference === "string" ? clampStr(body.sourceReference, 200) : void 0,
-      subtopics: Array.isArray(body.subtopics) ? body.subtopics : void 0,
+      subtopics: Array.isArray(body.subtopics) ? body.subtopics.slice(0, 60).map((raw) => {
+        const s = raw && typeof raw === "object" ? raw : {};
+        const rawOutcomes = Array.isArray(s.outcomes) ? s.outcomes : [];
+        return {
+          id: typeof s.id === "string" && s.id.trim() ? clampStr(s.id, 100) : `sub-${crypto6.randomBytes(4).toString("hex")}`,
+          code: clampStr(s.code, 40, ""),
+          title: clampStr(s.title, 220, ""),
+          outcomes: rawOutcomes.slice(0, 40).map((rawO) => {
+            const o = rawO && typeof rawO === "object" ? rawO : {};
+            return {
+              id: typeof o.id === "string" && o.id.trim() ? clampStr(o.id, 120) : `out-${crypto6.randomBytes(4).toString("hex")}`,
+              code: clampStr(o.code, 40, ""),
+              description: clampStr(o.description, 500, ""),
+              contentAreas: Array.isArray(o.contentAreas) ? o.contentAreas.slice(0, 20).map((c) => clampStr(c, 200)) : [],
+              skillsValues: Array.isArray(o.skillsValues) ? o.skillsValues.slice(0, 20).map((c) => clampStr(c, 120)) : [],
+              suggestedActivities: Array.isArray(o.suggestedActivities) ? o.suggestedActivities.slice(0, 20).map((c) => clampStr(c, 240)) : [],
+              assessmentGuidelines: Array.isArray(o.assessmentGuidelines) ? o.assessmentGuidelines.slice(0, 20).map((c) => clampStr(c, 240)) : []
+            };
+          }).filter((o) => o.description.length > 0)
+        };
+      }) : void 0,
       competences: Array.isArray(body.competences) ? body.competences.map((c) => clampStr(c, 100)) : void 0,
       values: Array.isArray(body.values) ? body.values.map((c) => clampStr(c, 100)) : void 0,
       recommendedAids: Array.isArray(body.recommendedAids) ? body.recommendedAids.map((c) => clampStr(c, 120)) : void 0
@@ -8713,6 +9015,30 @@ async function startServer() {
     const includeDuplicates = Boolean(req.body?.includeDuplicates);
     const result = curriculumDb.bulkPublishDocument(id, includeDuplicates);
     res.json({ ...result, stats: curriculumDb.getStats() });
+  });
+  app.delete("/api/admin/curriculum/documents/:id", requireAdmin2, (req, res) => {
+    const id = clampStr(req.params.id, 120, "");
+    const result = curriculumDb.deleteDocument(id);
+    if (!result) {
+      res.status(404).json({ error: "Source document not found." });
+      return;
+    }
+    if (result.storedFilename) {
+      try {
+        const resolvedBase = path6.resolve(UPLOAD_DIR) + path6.sep;
+        const resolvedTarget = path6.resolve(UPLOAD_DIR, path6.basename(result.storedFilename));
+        if (resolvedTarget.startsWith(resolvedBase) && fs5.existsSync(resolvedTarget)) {
+          fs5.unlinkSync(resolvedTarget);
+        }
+      } catch (err) {
+        console.warn("Could not unlink deleted curriculum upload file:", err);
+      }
+    }
+    res.json({
+      ok: true,
+      removedRecordsCount: result.removedRecordsCount,
+      stats: curriculumDb.getStats()
+    });
   });
   app.delete("/api/admin/curriculum/records/:id", requireAdmin2, (req, res) => {
     const id = clampStr(req.params.id, 100, "");
@@ -8796,30 +9122,6 @@ async function startServer() {
     );
     res.send(JSON.stringify(snapshot, null, 2));
   });
-  app.get("/api/admin/deploy/download", requireAdmin2, (_req, res) => {
-    const zipPath = path6.resolve(__dirname, "lutaplan-cpanel.zip");
-    if (!fs5.existsSync(zipPath)) {
-      res.status(404).json({
-        error: "Deployment archive not found on server. Run npm run build:cpanel to generate it."
-      });
-      return;
-    }
-    const stat = fs5.statSync(zipPath);
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader("Content-Disposition", 'attachment; filename="lutaplan-cpanel.zip"');
-    res.setHeader("Content-Length", String(stat.size));
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Cache-Control", "no-store");
-    const stream = fs5.createReadStream(zipPath);
-    stream.on("error", () => {
-      if (!res.headersSent) {
-        res.status(500).json({ error: "Unable to read deployment archive." });
-      } else {
-        res.end();
-      }
-    });
-    stream.pipe(res);
-  });
   app.post("/api/admin/curriculum/import", requireAdmin2, (req, res) => {
     try {
       const mode = req.body?.mode === "replace" ? "replace" : "merge";
@@ -8858,6 +9160,7 @@ async function startServer() {
           description: clampStr(o.description, 500, "")
         })).filter((o) => o.description.length > 0) : []
       })) : [],
+      competences: Array.isArray(item.competences) ? item.competences.slice(0, 30).map((c) => clampStr(c, 300, "")).filter(Boolean) : [],
       sourceReference: clampStr(item.sourceReference, 200, "")
     })).filter((x) => x.grade && x.subject && x.topic);
     if (sanitized.length === 0) {
@@ -9288,26 +9591,10 @@ async function startServer() {
         showSchoolLogo: Boolean(body.profile?.showSchoolLogo)
       }
     };
-    try {
-      const interaction = await withRetry(
-        () => ai.interactions.create({
-          model: MODEL_NAME,
-          store: false,
-          system_instruction: buildSystemInstruction(sanitizedPayload.framework),
-          input: buildGenerationPrompt(sanitizedPayload),
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: getSchemaForDocType(sanitizedPayload.type)
-          }
-        })
-      );
-      const rawText = (interaction.output_text ?? "").trim();
-      if (!rawText) {
-        res.status(502).json({ error: "Empty response received from the AI service." });
-        return;
-      }
-      const parsed = JSON.parse(rawText);
+    const wantsStream = String(req.headers.accept || "").includes("text/event-stream");
+    const thinkingLevel = getThinkingLevelForDocType(sanitizedPayload.type);
+    const finalizeDocument = (rawText) => {
+      const parsed = JSON.parse(stripJsonCodeFences(rawText));
       parsed.kind = sanitizedPayload.type;
       parsed.schoolName = sanitizedPayload.profile.schoolName;
       if (safeLogo && sanitizedPayload.profile.showSchoolLogo !== false) {
@@ -9347,7 +9634,7 @@ async function startServer() {
       if (caller) {
         recordUserUsage(caller.uid);
       }
-      res.json({
+      return {
         document: parsed,
         groundedTopicsCount: dbContext?.topics.length ?? 0,
         lineage: {
@@ -9359,7 +9646,119 @@ async function startServer() {
           sourceTopicIds: topicIds,
           sourceOutcomeIds: outcomeIds
         }
+      };
+    };
+    if (wantsStream) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no"
       });
+      res.flushHeaders?.();
+      const sendEvent = (event, data) => {
+        if (res.writableEnded) return;
+        res.write(`event: ${event}
+data: ${JSON.stringify(data)}
+
+`);
+      };
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(": keep-alive\n\n");
+        }
+      }, 1e4);
+      try {
+        sendEvent("progress", {
+          phase: "starting",
+          message: "Connecting to curriculum planning engine...",
+          chars: 0
+        });
+        const stream = await ai.interactions.create({
+          model: MODEL_NAME,
+          store: false,
+          stream: true,
+          generation_config: { thinking_level: thinkingLevel },
+          system_instruction: buildSystemInstruction(sanitizedPayload.framework),
+          input: buildGenerationPrompt(sanitizedPayload),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: getSchemaForDocType(sanitizedPayload.type)
+          }
+        });
+        let accumulated = "";
+        let lastEmitAt = 0;
+        for await (const event of stream) {
+          if (event.event_type === "step.delta" && event.delta.type === "text" && event.delta.text) {
+            accumulated += event.delta.text;
+            const now = Date.now();
+            if (now - lastEmitAt > 350) {
+              lastEmitAt = now;
+              sendEvent("progress", {
+                phase: "drafting",
+                message: "Drafting curriculum-aligned sections...",
+                chars: accumulated.length
+              });
+            }
+          }
+        }
+        const rawText = accumulated.trim();
+        if (!rawText) {
+          sendEvent("error", {
+            error: "Empty response received from the AI service.",
+            code: "AI_EMPTY_RESPONSE",
+            status: 502
+          });
+          res.end();
+          return;
+        }
+        sendEvent("progress", {
+          phase: "finalizing",
+          message: "Formatting document preview...",
+          chars: rawText.length
+        });
+        const result = finalizeDocument(rawText);
+        sendEvent("complete", result);
+        res.end();
+      } catch (err) {
+        console.error("Streaming Gemini API error:", err);
+        const raw = err instanceof Error ? err.message : "Failed to generate curriculum document.";
+        const low = raw.toLowerCase();
+        const isTimeout = low.includes("timeout") || low.includes("etimedout") || low.includes("econnreset") || err instanceof Error && err.name === "AbortError";
+        const message = low.includes("503") || low.includes("unavailable") || low.includes("overloaded") ? "The AI generation service is temporarily overloaded (HTTP 503). Please wait a few seconds and try again." : low.includes("429") || low.includes("resource_exhausted") ? "AI rate limit reached (HTTP 429). Please pause briefly and try generating again." : low.includes("403") || low.includes("permission_denied") ? "AI API key lacks permission for this model. Verify your GEMINI_API_KEY in Settings > Secrets." : low.includes("api_key_invalid") || low.includes("invalid api key") ? "The configured GEMINI_API_KEY is invalid. Check your key in Settings > Secrets." : isTimeout ? "The AI service took too long to respond. Please try generating again." : err instanceof SyntaxError || low.includes("unexpected token") || low.includes("json") ? "The AI returned an incomplete or unreadable response. Please try generating again." : raw;
+        sendEvent("error", {
+          error: message,
+          code: isTimeout ? "AI_TIMEOUT" : "AI_ERROR",
+          status: isTimeout ? 504 : 500
+        });
+        res.end();
+      } finally {
+        clearInterval(heartbeat);
+      }
+      return;
+    }
+    try {
+      const interaction = await withRetry(
+        () => ai.interactions.create({
+          model: MODEL_NAME,
+          store: false,
+          generation_config: { thinking_level: thinkingLevel },
+          system_instruction: buildSystemInstruction(sanitizedPayload.framework),
+          input: buildGenerationPrompt(sanitizedPayload),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: getSchemaForDocType(sanitizedPayload.type)
+          }
+        })
+      );
+      const rawText = (interaction.output_text ?? "").trim();
+      if (!rawText) {
+        res.status(502).json({ error: "Empty response received from the AI service." });
+        return;
+      }
+      res.json(finalizeDocument(rawText));
     } catch (err) {
       handleGeminiError(res, err);
     }
@@ -9411,6 +9810,7 @@ async function startServer() {
         () => ai.interactions.create({
           model: MODEL_NAME,
           store: false,
+          generation_config: { thinking_level: "low" },
           system_instruction: buildSystemInstruction(framework),
           input: `Update the following Zambian teaching document JSON according to this teacher request: "${instruction}". Preserve the exact JSON structure, metadata, official topic codes, and curriculum alignment, modifying only the relevant pedagogical content, activities, aids, or questions.
 
@@ -9428,7 +9828,7 @@ ${JSON.stringify(docForPrompt)}`,
         res.status(502).json({ error: "Empty response received during refinement." });
         return;
       }
-      const parsed = JSON.parse(rawText);
+      const parsed = JSON.parse(stripJsonCodeFences(rawText));
       parsed.kind = docType;
       if (existingLogo) {
         parsed.schoolLogoDataUrl = existingLogo;
@@ -9628,12 +10028,23 @@ ${JSON.stringify(docForPrompt)}`,
   });
   const isCompiledServer = path6.extname(__filename) === ".js" || path6.extname(__filename) === ".mjs";
   const serveStaticProd = process.env.NODE_ENV === "production" || isCompiledServer && process.env.NODE_ENV !== "development";
+  const disableHmr = process.env.DISABLE_HMR === "true";
+  let viteServer = null;
   if (!serveStaticProd) {
+    const ngAllowedHosts = (process.env.NG_ALLOWED_HOSTS || "").split(",").map((h) => h.trim()).filter(Boolean);
+    const allowedHosts = Array.from(
+      /* @__PURE__ */ new Set([".run.app", "localhost", "127.0.0.1", ...ngAllowedHosts])
+    );
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts,
+        ...disableHmr ? { hmr: false } : {}
+      },
       appType: "spa"
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distPath = resolveFrontendDir();
@@ -9670,7 +10081,7 @@ ${JSON.stringify(docForPrompt)}`,
           return;
         }
         res.status(503).type("html").send(
-          '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>Luta Plan frontend folder is missing</h2><p>The server started, but neither <code>web/index.html</code> nor <code>dist/index.html</code> was found next to <code>server.js</code>.</p><p>Upload the full contents of <code>cpanel-deploy/</code> (or extract <code>lutaplan-cpanel.zip</code>) so <code>web/</code> sits next to <code>server.js</code>.</p></body></html>'
+          '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>Luta Plan frontend folder is missing</h2><p>The server started, but neither <code>web/index.html</code> nor <code>dist/index.html</code> was found next to <code>server.js</code>.</p><p>Build the frontend with <code>npm run build</code> so <code>dist/index.html</code> exists before starting the production server.</p></body></html>'
         );
       });
     }
@@ -9678,11 +10089,24 @@ ${JSON.stringify(docForPrompt)}`,
   const onListening = () => {
     console.log(`Luta Plan server listening on ${PORT}`);
   };
-  if (typeof PORT === "string") {
-    app.listen(PORT, onListening);
-  } else {
-    app.listen(PORT, "0.0.0.0", onListening);
-  }
+  const httpServer = typeof PORT === "string" ? app.listen(PORT, onListening) : app.listen(PORT, "0.0.0.0", onListening);
+  httpServer.keepAliveTimeout = 65e3;
+  httpServer.headersTimeout = 66e3;
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, shutting down Luta Plan server...`);
+    const finish = () => process.exit(0);
+    const forceTimer = setTimeout(() => process.exit(0), 3e3);
+    forceTimer.unref();
+    httpServer.close(() => {
+      if (viteServer) {
+        viteServer.close().finally(finish);
+      } else {
+        finish();
+      }
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }
 startServer().catch((err) => {
   console.error("Failed to start Luta Plan server:", err);
