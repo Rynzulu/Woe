@@ -10569,12 +10569,16 @@ function sanitizeLogoDataUrl(value) {
   }
   return void 0;
 }
+var cachedAiClient = null;
 function getAiClient() {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || apiKey.length < 20 || /^\d+$/.test(apiKey)) {
     return null;
   }
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedAiClient.apiKey === apiKey) {
+    return cachedAiClient.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -10582,6 +10586,8 @@ function getAiClient() {
       }
     }
   });
+  cachedAiClient = { apiKey, client };
+  return client;
 }
 function isTransientError(err) {
   const msg = err instanceof Error ? err.message : String(err ?? "");
@@ -12814,11 +12820,28 @@ data: ${JSON.stringify(data)}
         });
         let accumulated = "";
         let lastEmitAt = 0;
+        let currentPhase = "starting";
         for await (const event of stream) {
-          if (event.event_type === "step.delta" && event.delta.type === "text" && event.delta.text) {
+          if (event.event_type === "interaction.created" && currentPhase === "starting") {
+            currentPhase = "connected";
+            sendEvent("progress", {
+              phase: "connected",
+              message: "Connected \u2014 preparing your syllabus context...",
+              chars: 0
+            });
+          } else if (event.event_type === "step.start" && (currentPhase === "starting" || currentPhase === "connected")) {
+            currentPhase = "thinking";
+            sendEvent("progress", {
+              phase: "thinking",
+              message: "Organizing curriculum structure...",
+              chars: 0
+            });
+          } else if (event.event_type === "step.delta" && event.delta.type === "text" && event.delta.text) {
+            const isFirstText = accumulated.length === 0;
             accumulated += event.delta.text;
             const now = Date.now();
-            if (now - lastEmitAt > 350) {
+            if (isFirstText || now - lastEmitAt > 250) {
+              currentPhase = "drafting";
               lastEmitAt = now;
               sendEvent("progress", {
                 phase: "drafting",
