@@ -417,14 +417,15 @@ var AppDatabase = class {
     );
   }
   mapMysqlUser(r) {
+    const role = r.role === "admin" ? "admin" : "teacher";
     return {
       uid: String(r.uid || ""),
       email: String(r.email || ""),
       passwordHash: String(r.password_hash || ""),
-      teacherName: String(r.teacher_name || "Educator"),
-      role: r.role === "admin" ? "admin" : "teacher",
-      schoolId: String(r.school_id || "default-school"),
-      schoolName: String(r.school_name || ""),
+      teacherName: String(r.teacher_name || (role === "admin" ? "Platform Administrator" : "Educator")),
+      role,
+      schoolId: role === "admin" ? "" : String(r.school_id || "default-school"),
+      schoolName: role === "admin" ? "" : String(r.school_name || ""),
       profileJson: parseJsonObject(r.profile_json),
       createdAt: toIso(r.created_at),
       updatedAt: toIso(r.updated_at)
@@ -437,17 +438,18 @@ var AppDatabase = class {
     const role = params.forceRole ?? (existingCount === 0 || normEmail === INITIAL_ADMIN_EMAIL.toLowerCase() ? "admin" : "teacher");
     const uid = `usr-${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const schoolName = (params.schoolName || "Zambia Basic School").trim().slice(0, 200);
-    const schoolId = sanitizeId(schoolName, "school");
-    const teacherName = (params.teacherName || "Educator").trim().slice(0, 150);
+    const isAdmin = role === "admin";
+    const schoolName = isAdmin ? "" : (params.schoolName || "Zambia Basic School").trim().slice(0, 200);
+    const schoolId = isAdmin ? "" : sanitizeId(schoolName, "school");
+    const teacherName = (params.teacherName || (isAdmin ? "Platform Administrator" : "Educator")).trim().slice(0, 150);
     const passwordHash = hashPassword(params.password);
     const profileJson = {
       tsNumber: "",
       employeeNumber: "",
-      jobTitle: role === "admin" ? "School Administrator" : "Class Teacher",
-      district: "Lusaka",
-      province: "Lusaka",
-      department: "General Education",
+      jobTitle: isAdmin ? "Platform Administrator" : "Class Teacher",
+      district: isAdmin ? "" : "Lusaka",
+      province: isAdmin ? "" : "Lusaka",
+      department: isAdmin ? "Platform Management" : "General Education",
       defaultBoys: 24,
       defaultGirls: 26,
       academicYear: String((/* @__PURE__ */ new Date()).getUTCFullYear()),
@@ -489,24 +491,26 @@ var AppDatabase = class {
       store.users[row.uid] = row;
       this.persistLocalStore();
     }
-    const existingSchool = await this.getSchool(schoolId);
-    if (!existingSchool) {
-      await this.upsertSchool(schoolId, {
-        id: schoolId,
-        name: schoolName,
-        district: String(profileJson.district || "Lusaka"),
-        province: String(profileJson.province || "Lusaka"),
-        ownerId: uid
+    if (!isAdmin && schoolId) {
+      const existingSchool = await this.getSchool(schoolId);
+      if (!existingSchool) {
+        await this.upsertSchool(schoolId, {
+          id: schoolId,
+          name: schoolName,
+          district: String(profileJson.district || "Lusaka"),
+          province: String(profileJson.province || "Lusaka"),
+          ownerId: uid
+        });
+      }
+      await this.upsertSchoolMember(schoolId, uid, {
+        uid,
+        schoolId,
+        displayName: teacherName,
+        email: normEmail,
+        role,
+        status: "active"
       });
     }
-    await this.upsertSchoolMember(schoolId, uid, {
-      uid,
-      schoolId,
-      displayName: teacherName,
-      email: normEmail,
-      role,
-      status: "active"
-    });
     return row;
   }
   async updateUserProfile(uid, patch) {
@@ -514,10 +518,11 @@ var AppDatabase = class {
     const existing = await this.findUserByUid(uid);
     if (!existing) return null;
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const schoolName = (patch.schoolName ?? existing.schoolName).trim().slice(0, 200);
-    const schoolId = sanitizeId(schoolName, "school");
-    const teacherName = (patch.teacherName ?? existing.teacherName).trim().slice(0, 150);
     const role = patch.role ?? existing.role;
+    const isAdmin = role === "admin";
+    const schoolName = isAdmin ? "" : (patch.schoolName ?? existing.schoolName).trim().slice(0, 200);
+    const schoolId = isAdmin ? "" : sanitizeId(schoolName, "school");
+    const teacherName = (patch.teacherName ?? existing.teacherName).trim().slice(0, 150);
     const profileJson = { ...existing.profileJson, ...patch.profileJson || {} };
     const updated = {
       ...existing,
@@ -548,26 +553,28 @@ var AppDatabase = class {
       store.users[uid] = updated;
       this.persistLocalStore();
     }
-    if (schoolId !== existing.schoolId) {
-      const existingSchool = await this.getSchool(schoolId);
-      if (!existingSchool) {
-        await this.upsertSchool(schoolId, {
-          id: schoolId,
-          name: schoolName,
-          district: String(profileJson.district || "Lusaka"),
-          province: String(profileJson.province || "Lusaka"),
-          ownerId: uid
-        });
+    if (!isAdmin && schoolId) {
+      if (schoolId !== existing.schoolId) {
+        const existingSchool = await this.getSchool(schoolId);
+        if (!existingSchool) {
+          await this.upsertSchool(schoolId, {
+            id: schoolId,
+            name: schoolName,
+            district: String(profileJson.district || "Lusaka"),
+            province: String(profileJson.province || "Lusaka"),
+            ownerId: uid
+          });
+        }
       }
+      await this.upsertSchoolMember(schoolId, uid, {
+        uid,
+        schoolId,
+        displayName: teacherName,
+        email: updated.email,
+        role,
+        status: "active"
+      });
     }
-    await this.upsertSchoolMember(schoolId, uid, {
-      uid,
-      schoolId,
-      displayName: teacherName,
-      email: updated.email,
-      role,
-      status: "active"
-    });
     return updated;
   }
   async createSession(uid) {
@@ -1535,7 +1542,7 @@ function registerAppRoutes(app) {
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
       const teacherName = String(body.teacherName || body.name || "").trim();
-      const schoolName = String(body.schoolName || "Zambia Basic School").trim();
+      const rawSchoolName = String(body.schoolName || "").trim();
       if (!isValidEmail(email)) {
         res.status(400).json({ error: "Enter a valid email address." });
         return;
@@ -1555,6 +1562,7 @@ function registerAppRoutes(app) {
       }
       const userCount = await appDb.countUsers();
       const role = userCount === 0 ? "admin" : "teacher";
+      const schoolName = role === "admin" ? "" : rawSchoolName || "Zambia Basic School";
       const user = await appDb.createUser({
         email,
         password,
@@ -6817,7 +6825,14 @@ function excelCellToText(value) {
   return "";
 }
 async function parseSpreadsheetBuffer(buffer, filename, hints) {
-  const excelModule = await import("exceljs");
+  let excelModule;
+  try {
+    excelModule = await import("exceljs");
+  } catch {
+    throw new Error(
+      "Excel (.xlsx) reading support is not installed on this server (missing exceljs). Save the file as CSV/JSON, install exceljs@4.4.0 on the host, or copy rows into Paste Topics."
+    );
+  }
   const ExcelJSLib = excelModule.default ?? excelModule;
   const wb = new ExcelJSLib.Workbook();
   const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
@@ -7207,16 +7222,34 @@ function classifyAiError(err) {
   const raw = err instanceof Error ? err.message : String(err ?? "");
   const upper = raw.toUpperCase();
   if (upper.includes("API_KEY_INVALID") || upper.includes("API KEY NOT VALID") || upper.includes("INVALID_API_KEY") || upper.includes("PERMISSION_DENIED") || /\b401\b/.test(raw) || /\b403\b/.test(raw)) {
-    return { fatal: true, reason: "Invalid or unauthorized GEMINI_API_KEY" };
+    return {
+      fatal: true,
+      reason: "GEMINI_API_KEY is invalid or lacks permission \u2014 check server environment settings"
+    };
   }
   if (upper.includes("NOT_FOUND") || /\b404\b/.test(raw)) {
-    return { fatal: true, reason: "Configured AI model was not found" };
+    return {
+      fatal: true,
+      reason: "Configured AI model was not found on this API key"
+    };
   }
   if (upper.includes("RESOURCE_EXHAUSTED") || /\b429\b/.test(raw)) {
-    return { fatal: true, reason: "AI API quota or rate limit exceeded (429)" };
+    return {
+      fatal: true,
+      reason: "AI rate limit or quota exceeded (HTTP 429) \u2014 wait briefly or use Paste Topics"
+    };
   }
-  if (upper.includes("TIMED OUT")) {
-    return { fatal: false, reason: "AI request timed out" };
+  if (upper.includes("UNAVAILABLE") || upper.includes("OVERLOADED") || /\b503\b/.test(raw)) {
+    return {
+      fatal: false,
+      reason: "AI service was temporarily busy (HTTP 503)"
+    };
+  }
+  if (upper.includes("TIMED OUT") || upper.includes("TIMEOUT")) {
+    return {
+      fatal: false,
+      reason: "AI reading timed out \u2014 try splitting large PDFs into smaller files"
+    };
   }
   return { fatal: false, reason: raw.slice(0, 140) || "AI extraction error" };
 }
@@ -7263,11 +7296,13 @@ async function extractCurriculumFromUpload(params) {
   } catch (err) {
     console.error("Local file parsing error:", err);
     if (ext !== "pdf" || !ai) {
+      const detail = err instanceof Error ? err.message : "Unknown error";
+      const friendly = /exceljs/i.test(detail) ? detail : /password|encrypt/i.test(detail) ? `This ${ext.toUpperCase()} file appears to be password-protected. Unlock it and upload again.` : `Could not read this ${ext.toUpperCase()} file (${detail}). Check it is not corrupted, save as DOCX/PDF with selectable text, or use Paste Topics.`;
       return {
         records: [],
         extractionMethod: "deterministic",
         extractionStatus: "failed",
-        extractionNotes: `Failed to read ${ext.toUpperCase()} contents: ${err instanceof Error ? err.message : "Unknown error"}`
+        extractionNotes: friendly
       };
     }
   }
@@ -7505,8 +7540,8 @@ ${chunks[idx]}`,
   return {
     records: [],
     extractionMethod: "deterministic",
-    extractionStatus: "needs_review",
-    extractionNotes: extractedText.length < 100 ? `No selectable text was found in this file (it may be scanned or image-based). ${aiErrorNote ? `AI OCR failed: ${aiErrorNote}.` : "Configure a valid GEMINI_API_KEY for scanned PDF extraction or add topics manually."}` : `Document text was read, but no standard numbered syllabus headings (e.g., 5.14 Topic Name or TOPIC 1: Name) were detected automatically.${aiErrorNote ? ` AI extraction failed: ${aiErrorNote}.` : ""} You can add structured entries manually in the Admin editor.`
+    extractionStatus: extractedText.length < 100 ? "failed" : "needs_review",
+    extractionNotes: extractedText.length < 100 ? `No selectable text was found in this file (it is likely a scanned image PDF). ${aiErrorNote ? `AI scanning failed: ${aiErrorNote}.` : "Add a valid GEMINI_API_KEY for scanned PDF reading, upload a text-based PDF/DOCX, or enter topics under Paste Topics."}` : `Text was read from the file, but no standard numbered syllabus headings (e.g., 5.14 Topic Name or TOPIC 1: Name) were detected automatically.${aiErrorNote ? ` AI extraction failed: ${aiErrorNote}.` : ""} Copy and format the headings under Paste Topics or add entries via Add Manual Entry.`
   };
 }
 
@@ -7957,6 +7992,1321 @@ var PlanningDatabase = class {
   }
 };
 var planningDb = new PlanningDatabase();
+
+// src/utils/templateGenerator.ts
+function formatWeekRange(termStartDate, weekIndex) {
+  if (!termStartDate) return `Week ${weekIndex + 1}`;
+  const start = /* @__PURE__ */ new Date(`${termStartDate}T00:00:00`);
+  if (Number.isNaN(start.getTime())) return `Week ${weekIndex + 1}`;
+  const monday = new Date(start);
+  monday.setDate(start.getDate() + weekIndex * 7);
+  const friday = new Date(monday);
+  friday.setDate(monday.getDate() + 4);
+  const fmt = (d) => d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+  return `${fmt(monday)} \u2013 ${fmt(friday)}`;
+}
+function uniqueNonEmpty(values) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const raw of values) {
+    const clean = String(raw || "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+function flattenContext(input) {
+  const units = [];
+  const topics = input.curriculumContext?.topics ?? [];
+  for (const t of topics) {
+    const topicLabel = [t.code, t.topic].filter(Boolean).join(" ").replace(/^(\S+)\s+\1\b/, "$1").trim() || t.topic;
+    const ref = t.sourceReference || `${input.framework} ${input.grade} ${input.subject} Syllabus`;
+    const aids = uniqueNonEmpty(t.recommendedAids ?? []);
+    const competences = uniqueNonEmpty(t.competences ?? []);
+    const values = uniqueNonEmpty(t.values ?? []);
+    const crossCuttingIssues = uniqueNonEmpty(t.crossCuttingIssues ?? []);
+    if (t.subtopics && t.subtopics.length > 0) {
+      for (const s of t.subtopics) {
+        const subLabel = [s.code, s.title].filter(Boolean).join(" ").replace(/^(\S+)\s+\1\b/, "$1").trim() || s.title || topicLabel;
+        const outcomes = uniqueNonEmpty(
+          (s.outcomes ?? []).map(
+            (o) => o.code && !o.description.startsWith(o.code) ? `${o.code} ${o.description}` : o.description
+          )
+        );
+        const contentAreas = uniqueNonEmpty(
+          (s.outcomes ?? []).flatMap((o) => o.contentAreas ?? [])
+        );
+        const skillsValues = uniqueNonEmpty(
+          (s.outcomes ?? []).flatMap((o) => o.skillsValues ?? [])
+        );
+        const activities = uniqueNonEmpty(
+          (s.outcomes ?? []).flatMap((o) => o.suggestedActivities ?? [])
+        );
+        const assessments = uniqueNonEmpty(
+          (s.outcomes ?? []).flatMap((o) => o.assessmentGuidelines ?? [])
+        );
+        units.push({
+          topicId: t.id,
+          subtopicId: s.id,
+          topicCode: t.code || "",
+          topic: topicLabel,
+          subTopic: subLabel,
+          outcomes,
+          contentAreas,
+          skillsValues,
+          crossCuttingIssues,
+          activities,
+          assessments,
+          aids,
+          competences,
+          values,
+          reference: ref
+        });
+      }
+    } else {
+      units.push({
+        topicId: t.id,
+        subtopicId: "",
+        topicCode: t.code || "",
+        topic: topicLabel,
+        subTopic: input.subTopic || topicLabel,
+        outcomes: input.specificOutcome ? [input.specificOutcome] : competences,
+        contentAreas: [],
+        skillsValues: [],
+        crossCuttingIssues,
+        activities: [],
+        assessments: [],
+        aids,
+        competences,
+        values,
+        reference: ref
+      });
+    }
+  }
+  if (units.length === 0) {
+    const fallbackTopic = input.topic.trim() || `${input.subject} Core Topic`;
+    const fallbackSub = input.subTopic.trim() || fallbackTopic;
+    units.push({
+      topicId: "",
+      subtopicId: "",
+      topicCode: "",
+      topic: fallbackTopic,
+      subTopic: fallbackSub,
+      outcomes: input.specificOutcome?.trim() ? [input.specificOutcome.trim()] : [],
+      contentAreas: [],
+      skillsValues: [],
+      crossCuttingIssues: [],
+      activities: [],
+      assessments: [],
+      aids: [],
+      competences: [],
+      values: [],
+      reference: `${input.framework} ${input.grade} ${input.subject} Syllabus`
+    });
+  }
+  return units;
+}
+function buildLessonStageDurations(totalMinutes) {
+  const safeTotal = Math.max(20, Math.round(totalMinutes || 40));
+  const intro = Math.max(3, Math.round(safeTotal * 0.12));
+  const explore = Math.max(5, Math.round(safeTotal * 0.25));
+  const practice = Math.max(5, Math.round(safeTotal * 0.3));
+  const assess = Math.max(4, Math.round(safeTotal * 0.2));
+  const conclusion = Math.max(3, safeTotal - intro - explore - practice - assess);
+  const diff = safeTotal - (intro + explore + practice + assess + conclusion);
+  return [intro, explore, practice + diff, assess, conclusion];
+}
+function defaultMaterials(aids) {
+  const list = uniqueNonEmpty(aids);
+  if (list.length > 0) return list.join(", ");
+  return "Chalkboard, chalk, exercise books, manila chart, locally available classroom aids";
+}
+function buildSchemeTemplate(input) {
+  const units = flattenContext(input);
+  const weeksCount = Math.min(14, Math.max(4, Math.round(input.weeksCount || 13)));
+  const planByWeek = /* @__PURE__ */ new Map();
+  for (const w of input.weeklyTopicPlan ?? []) {
+    if (w && Number.isFinite(w.week)) planByWeek.set(w.week, w);
+  }
+  const rows = [];
+  const defaultMidWeek = weeksCount >= 10 ? Math.floor(weeksCount / 2) : -1;
+  const isCbc = input.framework === "CBC";
+  const noteSuffix = input.customNotes?.trim() ? ` | Note: ${input.customNotes.trim()}` : "";
+  let teachingIndex = 0;
+  for (let week = 1; week <= weeksCount; week++) {
+    const dateRange = formatWeekRange(input.termStartDate, week - 1);
+    const assigned = planByWeek.get(week);
+    if (assigned?.isMilestone) {
+      rows.push({
+        week,
+        date: dateRange,
+        isMilestoneRow: true,
+        milestoneLabel: assigned.topic || "Assessment & Review",
+        topic: assigned.topic || "Assessment & Review",
+        subTopic: "Revision & Progress Check",
+        specificCompetences: isCbc ? "Demonstrate mastery of covered term competences." : "",
+        specificOutcome: isCbc ? void 0 : "Demonstrate understanding of covered term outcomes.",
+        content: "Term topics covered prior to this week",
+        learningActivities: [
+          "Structured revision exercises on key concepts",
+          "Individual assessment task and marking",
+          "Feedback and targeted remedial support"
+        ],
+        expectedStandard: "Learners complete the milestone task accurately according to class rubric.",
+        tlMethods: "Guided revision, written/practical assessment, peer review",
+        tlMaterials: "Test papers, chalkboard, marking scheme, exercise books",
+        assessmentMethods: "Formal milestone test / class assessment",
+        references: `${input.framework} ${input.grade} ${input.subject} Syllabus`,
+        remarks: ""
+      });
+      continue;
+    }
+    if (!assigned && week === weeksCount) {
+      rows.push({
+        week,
+        date: dateRange,
+        isMilestoneRow: true,
+        milestoneLabel: "Revision & End-of-Term Assessment",
+        topic: "Revision & End-of-Term Assessment",
+        subTopic: "Comprehensive Term Review",
+        specificCompetences: isCbc ? "Apply term competences in summative tasks." : "",
+        specificOutcome: isCbc ? void 0 : "Recall and apply term learning outcomes in summative tasks.",
+        content: "All topics taught during the term",
+        learningActivities: [
+          "Review key concepts and address difficult areas",
+          "Administer end-of-term examination",
+          "Mark, record scores, and prepare learner feedback"
+        ],
+        expectedStandard: "Learners demonstrate expected standard across term topics.",
+        tlMethods: "Revision Q&A, summative test, feedback conference",
+        tlMaterials: "Examination papers, marking key, mark sheet, chalkboard",
+        assessmentMethods: input.assessmentSchedule?.trim() || "End-of-term examination",
+        references: `${input.framework} ${input.grade} ${input.subject} Syllabus`,
+        remarks: ""
+      });
+      continue;
+    }
+    if (!assigned && week === defaultMidWeek) {
+      rows.push({
+        week,
+        date: dateRange,
+        isMilestoneRow: true,
+        milestoneLabel: "Mid-Term Test & Remediation",
+        topic: "Mid-Term Test & Remediation",
+        subTopic: "Progress Assessment (Weeks 1\u2013" + (week - 1) + ")",
+        specificCompetences: isCbc ? "Demonstrate competences covered in the first half of the term." : "",
+        specificOutcome: isCbc ? void 0 : "Demonstrate mastery of learning outcomes taught so far.",
+        content: "First-half term topics",
+        learningActivities: [
+          "Short recap of first-half topics",
+          "Mid-term written/practical test",
+          "Corrections and remedial coaching for struggling learners"
+        ],
+        expectedStandard: "Learners meet mid-term benchmark and correct identified gaps.",
+        tlMethods: "Assessment, whole-class review, remedial grouping",
+        tlMaterials: "Assessment sheets, chalkboard, marking guide",
+        assessmentMethods: "Mid-term test",
+        references: `${input.framework} ${input.grade} ${input.subject} Syllabus`,
+        remarks: ""
+      });
+      continue;
+    }
+    let unit = units[teachingIndex % units.length];
+    if (assigned?.topic) {
+      const topicUnits = units.filter(
+        (u) => assigned.topicId && u.topicId === assigned.topicId || u.topic.toLowerCase().includes(assigned.topic.toLowerCase()) || assigned.topic.toLowerCase().includes(u.topic.toLowerCase())
+      );
+      let chosenUnits = topicUnits;
+      if (topicUnits.length > 0 && assigned.subtopicIds && assigned.subtopicIds.length > 0) {
+        const idSet = new Set(assigned.subtopicIds);
+        const byId = topicUnits.filter((u) => u.subtopicId && idSet.has(u.subtopicId));
+        if (byId.length > 0) chosenUnits = byId;
+      } else if (topicUnits.length > 0 && assigned.subTopic?.trim()) {
+        const subTerms = assigned.subTopic.split(";").map((s) => s.trim().toLowerCase()).filter(Boolean);
+        const byName = topicUnits.filter(
+          (u) => subTerms.some(
+            (term) => u.subTopic.toLowerCase().includes(term) || term.includes(u.subTopic.toLowerCase())
+          )
+        );
+        if (byName.length > 0) chosenUnits = byName;
+      }
+      if (chosenUnits.length > 0) {
+        const first = chosenUnits[0];
+        unit = {
+          ...first,
+          subTopic: assigned.subTopic?.trim() && chosenUnits.length === 1 && !assigned.subtopicIds?.length ? assigned.subTopic.trim() : uniqueNonEmpty(chosenUnits.map((u) => u.subTopic)).join("; "),
+          outcomes: uniqueNonEmpty(chosenUnits.flatMap((u) => u.outcomes)),
+          activities: uniqueNonEmpty(chosenUnits.flatMap((u) => u.activities)),
+          assessments: uniqueNonEmpty(chosenUnits.flatMap((u) => u.assessments)),
+          aids: uniqueNonEmpty(chosenUnits.flatMap((u) => u.aids)),
+          competences: uniqueNonEmpty(chosenUnits.flatMap((u) => u.competences)),
+          values: uniqueNonEmpty(chosenUnits.flatMap((u) => u.values))
+        };
+      } else {
+        unit = {
+          ...unit,
+          topic: assigned.topic,
+          subTopic: assigned.subTopic?.trim() || assigned.topic,
+          outcomes: assigned.subTopic?.trim() ? [] : unit.outcomes,
+          activities: assigned.subTopic?.trim() ? [] : unit.activities
+        };
+      }
+    }
+    teachingIndex++;
+    const primaryOutcome = unit.outcomes[0] || (isCbc ? `Demonstrate expected competence in ${unit.subTopic}.` : `Explain and apply key concepts of ${unit.subTopic}.`);
+    const activities = unit.activities.length > 0 ? unit.activities : [
+      `Teacher introduces ${unit.subTopic} using familiar local examples`,
+      `Group/pair exploration task on ${unit.subTopic}`,
+      "Individual written or practical exercise and class feedback"
+    ];
+    rows.push({
+      week,
+      date: dateRange,
+      topic: unit.topic,
+      subTopic: unit.subTopic,
+      specificCompetences: isCbc ? unit.outcomes.join("; ") || primaryOutcome : "",
+      specificOutcome: isCbc ? void 0 : unit.outcomes.join("; ") || primaryOutcome,
+      content: unit.subTopic + noteSuffix,
+      learningActivities: activities,
+      expectedStandard: unit.outcomes.length > 0 ? `Learners demonstrate: ${unit.outcomes[0]}` : `Learners accurately complete tasks on ${unit.subTopic}.`,
+      tlMethods: isCbc ? "Learner-centred inquiry, group discussion, think-pair-share, demonstration" : "Exposition, guided discovery, question and answer, supervised practice",
+      tlMaterials: defaultMaterials(unit.aids),
+      assessmentMethods: unit.assessments.join("; ") || "Oral questioning, observation checklist, exercise book check",
+      references: `${unit.reference} (add Pupil's Book page)`,
+      remarks: ""
+    });
+  }
+  return {
+    kind: "scheme",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    province: input.profile.province || "",
+    district: input.profile.district || "",
+    teacherName: input.profile.teacherName || "Teacher Name",
+    tsNumber: input.profile.tsNumber || "",
+    subject: input.subject,
+    grade: input.grade,
+    framework: input.framework,
+    term: input.term,
+    year: input.academicYear,
+    weeksCount,
+    lessonsPerWeek: input.lessonsPerWeek,
+    availablePeriods: input.availablePeriods,
+    termStartDate: input.termStartDate,
+    rows
+  };
+}
+function buildLessonPlanTemplate(input) {
+  const units = flattenContext(input);
+  const unit = units[0];
+  const durationMinutes = Math.min(120, Math.max(20, Math.round(input.durationMinutes || 40)));
+  const [d1, d2, d3, d4, d5] = buildLessonStageDurations(durationMinutes);
+  const isCbc = input.framework === "CBC";
+  const boys = input.profile.defaultBoys ?? 0;
+  const girls = input.profile.defaultGirls ?? 0;
+  const totalPupils = boys + girls;
+  const outcomes = unit.outcomes.length > 0 ? unit.outcomes : [
+    input.specificOutcome?.trim() || `Explain and apply the main concepts of ${unit.subTopic}.`
+  ];
+  const steps = [
+    {
+      contentStage: "Introduction & Hook",
+      durationMinutes: d1,
+      teacherActivity: `Greet learners, check readiness, and ask 2\u20133 prior-knowledge questions linking everyday life to ${unit.subTopic}. State the lesson focus clearly on the chalkboard.`,
+      learnersActivity: "Respond to questions, share prior knowledge, and observe the lesson focus.",
+      method: "Question & Answer / Brainstorming"
+    },
+    {
+      contentStage: "Lesson Development (New Concept)",
+      durationMinutes: d2,
+      teacherActivity: `Present and demonstrate key ideas of ${unit.subTopic} step by step using ${defaultMaterials(unit.aids)}.${input.customNotes?.trim() ? ` Incorporate: ${input.customNotes.trim()}.` : ""}`,
+      learnersActivity: "Listen actively, observe demonstrations, take brief notes, and ask clarifying questions.",
+      method: isCbc ? "Guided Inquiry & Demonstration" : "Explanation & Demonstration"
+    },
+    {
+      contentStage: "Guided Practice / Group Activity",
+      durationMinutes: d3,
+      teacherActivity: `Organize learners into small mixed-ability groups. Assign a practical task on ${unit.subTopic}, circulate to support groups, and check for misconceptions.`,
+      learnersActivity: unit.activities[0] || `Collaborate in groups to work through examples on ${unit.subTopic} and present findings to the class.`,
+      method: "Collaborative Group Work / Think-Pair-Share"
+    },
+    {
+      contentStage: "Individual Application & Assessment",
+      durationMinutes: d4,
+      teacherActivity: `Assign short individual practice questions on ${unit.subTopic}. Mark selected samples and note learners needing remedial follow-up.`,
+      learnersActivity: "Complete individual exercise in exercise books and make corrections.",
+      method: "Individual Practice & Observation"
+    },
+    {
+      contentStage: "Conclusion & Recap",
+      durationMinutes: d5,
+      teacherActivity: `Summarize the key points of ${unit.subTopic}, link back to the lesson ${isCbc ? "competence" : "outcome"}, and give homework instructions.`,
+      learnersActivity: "State one key takeaway, ask final questions, and copy homework.",
+      method: "Whole-Class Recap"
+    }
+  ];
+  return {
+    kind: "lesson_plan",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    teacherName: input.profile.teacherName || "Teacher Name",
+    date: input.termStartDate || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
+    time: "[Enter Lesson Time]",
+    grade: input.grade,
+    subject: input.subject,
+    framework: input.framework,
+    durationMinutes,
+    noOfPupils: totalPupils > 0 ? `Boys: ${boys} | Girls: ${girls} | Total: ${totalPupils}` : "Boys: __ | Girls: __ | Total: __",
+    topic: unit.topic,
+    subTopic: unit.subTopic,
+    learningOutcomes: outcomes,
+    learningObjective: isCbc ? `By the end of the lesson, learners should demonstrate competence in: ${outcomes[0]}` : `By the end of the lesson, learners should be able to: ${outcomes[0]}`,
+    lessonGoal: `Develop understanding and practical application of ${unit.subTopic}.`,
+    rationale: `This lesson equips ${input.grade} learners with foundational knowledge and skills in ${unit.topic} (${input.framework}) applicable to everyday life in Zambia.`,
+    prerequisiteKnowledge: `Learners have prior classroom or everyday experience relevant to ${unit.topic}.`,
+    references: unit.reference,
+    textbookReferences: `[Add ${input.subject} Pupil's Book & Teacher's Guide page numbers]`,
+    teachingAids: defaultMaterials(unit.aids),
+    steps,
+    homeworkQuestions: [
+      `1. List or explain two key ideas learned today about ${unit.subTopic}.`,
+      `2. [Add 1\u20132 practice questions from the Pupil's Book on ${unit.subTopic}.]`
+    ],
+    homeworkInstructions: "Complete in your exercise book neatly before the next lesson.",
+    homeworkDue: "Next lesson",
+    assessment: unit.assessments.join("; ") || "Oral questions during introduction, group work observation, and individual exercise check.",
+    conclusion: `Whole-class recap confirming mastery of ${unit.subTopic}.`,
+    reflection: "[Record strengths, challenges, and follow-up actions after teaching]",
+    inclusiveStrategies: [
+      "Use clear chalkboard lettering and oral repetition for learners with visual/hearing needs.",
+      "Pair learners strategically so everyone participates in group tasks."
+    ],
+    differentiatedActivities: [
+      "Core task: complete standard class exercise independently.",
+      "Guided support: provide worked example cards for learners needing extra scaffolding."
+    ],
+    remedialSuggestions: [
+      `Hold a brief small-group review of ${unit.subTopic} using concrete local aids.`
+    ],
+    enrichmentActivities: [
+      `Assign one real-life extension problem applying ${unit.subTopic} to local community life.`
+    ],
+    schemeId: input.schemeId,
+    forecastId: input.forecastId,
+    weekNumber: input.weekNumber,
+    dayOfWeek: input.dayOfWeek
+  };
+}
+function buildWeeklyForecastTemplate(input) {
+  const units = flattenContext(input);
+  const days = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"];
+  const weekNum = Math.max(1, Math.round(input.weekNumber || 1));
+  const startStr = input.termStartDate;
+  let weekBeginning = "";
+  let weekEnding = "";
+  if (startStr) {
+    const base = /* @__PURE__ */ new Date(`${startStr}T00:00:00`);
+    if (!Number.isNaN(base.getTime())) {
+      const mon = new Date(base);
+      mon.setDate(base.getDate() + (weekNum - 1) * 7);
+      const fri = new Date(mon);
+      fri.setDate(mon.getDate() + 4);
+      weekBeginning = mon.toISOString().slice(0, 10);
+      weekEnding = fri.toISOString().slice(0, 10);
+    }
+  }
+  const rows = days.map((day, idx) => {
+    const unit = units[idx % units.length];
+    return {
+      day,
+      topic: unit.topic,
+      subTopic: unit.subTopic,
+      specificOutcomes: unit.outcomes[idx % Math.max(1, unit.outcomes.length)] || `Cover ${unit.subTopic} (Part ${idx + 1}).`,
+      teachingLearningMaterials: unit.aids.length > 0 ? unit.aids : ["Chalkboard", "Exercise books", "Pupil textbook"],
+      references: [unit.reference],
+      tlTechniquesStrategies: [
+        idx === 4 ? "Recap, quiz & remedial review" : "Guided discovery & group work",
+        "Question & answer"
+      ],
+      teachingAndLearningAids: unit.aids.length > 0 ? unit.aids : ["Charts", "Locally available aids"],
+      recordsOfWork: "",
+      remarks: ""
+    };
+  });
+  return {
+    kind: "weekly_forecast",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    teacherName: input.profile.teacherName || "Teacher Name",
+    tsNumber: input.profile.tsNumber || "",
+    weekBeginning: weekBeginning || "[Week Beginning]",
+    weekEnding: weekEnding || "[Week Ending]",
+    subject: input.subject,
+    grade: input.grade,
+    framework: input.framework,
+    term: input.term,
+    weekNumber: weekNum,
+    year: input.academicYear,
+    schemeId: input.schemeId,
+    content: units.map((u) => u.subTopic).join(", "),
+    suggestedActivities: uniqueNonEmpty(units.flatMap((u) => u.activities)).slice(0, 5),
+    assessmentMethods: "Oral questioning, class exercise check, weekly recap quiz",
+    rows
+  };
+}
+function buildWorkPlanTemplate(input) {
+  return {
+    kind: "individual_work_plan",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    jobHolderName: input.profile.teacherName || "Teacher Name",
+    workPlanPeriod: `${input.term}, ${input.academicYear}`,
+    jobTitle: input.profile.jobTitle || "Teacher",
+    tsNumber: input.profile.tsNumber || "",
+    employeeNumber: input.profile.employeeNumber || "",
+    departmentSection: input.profile.department || `${input.subject} Department`,
+    jobPurpose: `Deliver quality ${input.framework}-aligned ${input.subject} instruction for ${input.grade} learners and maintain accurate school planning and assessment records.`,
+    grade: input.grade,
+    subject: input.subject,
+    rows: [
+      {
+        keyResultArea: "1. Curriculum Planning & Preparation",
+        principalAccountabilities: [
+          `Prepare approved Schemes of Work, Weekly Forecasts, and Lesson Plans for ${input.grade} ${input.subject}.`,
+          "Align all lessons to the official CDC syllabus."
+        ],
+        targetsPerformanceStandards: [
+          "100% of term planning documents submitted on schedule.",
+          "Lesson plans ready before each lesson delivery."
+        ],
+        scheduleOfActivities: [`Beginning of ${input.term} & weekly preparation`],
+        rating: ""
+      },
+      {
+        keyResultArea: "2. Teaching & Classroom Delivery",
+        principalAccountabilities: [
+          `Deliver ${input.lessonsPerWeek} structured lessons per week using learner-centred methods.`,
+          "Support inclusive participation and use locally available teaching aids."
+        ],
+        targetsPerformanceStandards: [
+          `At least ${Math.max(1, input.availablePeriods)} planned periods covered accurately.`,
+          "Active learner participation observed during lessons."
+        ],
+        scheduleOfActivities: [`Weeks 1\u2013${input.weeksCount}, ${input.term}`],
+        rating: ""
+      },
+      {
+        keyResultArea: "3. Assessment & Remedial Support",
+        principalAccountabilities: [
+          "Conduct continuous class checks, mid-term tests, and end-of-term examinations.",
+          "Provide targeted remedial exercises for struggling learners."
+        ],
+        targetsPerformanceStandards: [
+          "Marked exercises returned timely with constructive feedback.",
+          "Updated assessment mark sheets submitted on time."
+        ],
+        scheduleOfActivities: ["Continuous throughout the term"],
+        rating: ""
+      },
+      {
+        keyResultArea: "4. Records of Work & Reporting",
+        principalAccountabilities: [
+          "Maintain accurate Records of Work, attendance registers, and learner progress reports.",
+          "Participate in departmental meetings and CPDs."
+        ],
+        targetsPerformanceStandards: [
+          "Weekly Records of Work updated every Friday.",
+          "All term reports completed accurately before school closes."
+        ],
+        scheduleOfActivities: ["Weekly & End of Term"],
+        rating: ""
+      }
+    ],
+    supervisorName: "[Head of Department / Supervisor]",
+    countersigningOfficerName: "[Head Teacher]"
+  };
+}
+function stripSyllabusCode(raw) {
+  return String(raw || "").trim().replace(/^\d+(?:\.\d+)*\s*[-–:.]?\s*/, "").replace(
+    /^(?:by the end of (?:the|this) lesson,?\s*)?(?:learners|pupils|students)\s+(?:should|will|shall|must)\s+(?:be able to\s+)?/i,
+    ""
+  ).replace(/\.+$/, "").trim();
+}
+function lowerFirst(value) {
+  if (!value) return "";
+  return value.charAt(0).toLowerCase() + value.slice(1);
+}
+function capFirst(value) {
+  if (!value) return "";
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+function parseOutcomeParts(rawOutcome, fallbackSubTopic) {
+  const cleanSub = stripSyllabusCode(fallbackSubTopic) || fallbackSubTopic.trim() || "this topic";
+  const cleaned = stripSyllabusCode(rawOutcome);
+  if (!cleaned) {
+    return { verb: "explain", phrase: cleanSub, cleanSub };
+  }
+  const match = cleaned.match(
+    /^(define|state|list|name|mention|identify|recogni[sz]e|locate|label|describe|explain|outline|illustrate|compare|contrast|distinguish|differentiate|calculate|compute|solve|find|add|subtract|multiply|divide|simplify|convert|measure|estimate|draw|sketch|construct|demonstrate|apply|use|show|classify|group|sort|analyse|analyze|evaluate|assess|justify|interpret|predict|formulate|create|design|write|read|summarise|summarize)\b\s+(.*)$/i
+  );
+  if (match) {
+    return {
+      verb: match[1].toLowerCase(),
+      phrase: match[2].trim() || cleanSub,
+      cleanSub
+    };
+  }
+  return { verb: "", phrase: cleaned, cleanSub };
+}
+function phraseQuestionFromOutcome(params) {
+  const { verb, phrase, cleanSub } = parseOutcomeParts(params.outcome, params.subTopic);
+  const diff = params.difficulty || "standard";
+  const lowerPhrase = lowerFirst(phrase);
+  const capPhrase = capFirst(phrase);
+  const idx = params.index;
+  if (params.mode === "true_false") {
+    const stems = [
+      `State whether the following statement is TRUE or FALSE: Mastery of ${cleanSub} enables a learner to ${verb ? `${verb} ` : ""}${lowerPhrase}.`,
+      `TRUE or FALSE: Under ${cleanSub}, learners are expected to correctly ${verb || "apply"} ${lowerPhrase}.`
+    ];
+    return stems[idx % stems.length];
+  }
+  if (params.mode === "fill_blank") {
+    return `Complete the sentence: In ${cleanSub}, one key skill/concept is to __________________ (${verb ? `${verb} ` : ""}${lowerPhrase}).`;
+  }
+  if (params.mode === "mcq") {
+    if (/(calculate|compute|solve|find|add|subtract|multiply|divide|simplify|convert|measure|estimate)/.test(verb)) {
+      const stems2 = [
+        `Which of the following is the correct result when you ${verb} ${lowerPhrase}?`,
+        `[Insert numerical example] Correctly ${verb} ${lowerPhrase}. Which option shows the right answer?`
+      ];
+      return stems2[idx % stems2.length];
+    }
+    if (/(define|state|list|name|mention|identify|recogni|locate|label)/.test(verb)) {
+      const stems2 = [
+        `Which of the following best helps to ${verb} ${lowerPhrase}?`,
+        `With reference to ${cleanSub}, which option correctly identifies ${lowerPhrase}?`
+      ];
+      return stems2[idx % stems2.length];
+    }
+    if (/(compare|contrast|distinguish|differentiate|classify|group|sort)/.test(verb)) {
+      return `Which option correctly ${verb}s ${lowerPhrase} under ${cleanSub}?`;
+    }
+    const stems = [
+      `Which statement BEST demonstrates the correct way to ${verb || "understand"} ${lowerPhrase}?`,
+      `In ${cleanSub}, which of the following accurately applies ${lowerPhrase}?`
+    ];
+    return stems[idx % stems.length];
+  }
+  if (params.mode === "practical") {
+    return `Practical Task (${cleanSub}): Using locally available materials, ${verb || "demonstrate"} ${lowerPhrase}. Record your steps and observation clearly.`;
+  }
+  if (params.mode === "competency_based") {
+    return `Competency Scenario (${cleanSub}): In a real-life situation in your local Zambian community, show how you would ${verb || "apply"} ${lowerPhrase}. Explain the steps you used and why they work.`;
+  }
+  if (/(define|state|list|name|mention)/.test(verb)) {
+    const stems = diff === "challenging" ? [`State clearly and give one practical example for ${lowerPhrase}.`] : [
+      `${capFirst(verb)} ${lowerPhrase}.`,
+      `With reference to ${cleanSub}, ${verb} the key points about ${lowerPhrase}.`
+    ];
+    return stems[idx % stems.length];
+  }
+  if (/(calculate|compute|solve|find|add|subtract|multiply|divide|simplify|convert|measure|estimate)/.test(verb)) {
+    const stems = [
+      `[Insert numbers/values] Show all your working clearly to ${verb} ${lowerPhrase}.`,
+      `Using a local Zambian example, ${verb} ${lowerPhrase}. Show every step of your working.`
+    ];
+    return stems[idx % stems.length];
+  }
+  if (/(compare|contrast|distinguish|differentiate)/.test(verb)) {
+    return `Clearly ${verb} ${lowerPhrase}. Give at least two valid points in your answer.`;
+  }
+  if (/(draw|sketch|construct|label)/.test(verb)) {
+    return `${capFirst(verb)} a neat, clearly labelled diagram or illustration to show ${lowerPhrase}.`;
+  }
+  if (/(analyse|analyze|evaluate|assess|justify)/.test(verb)) {
+    return `${capFirst(verb)} ${lowerPhrase}. Support your answer with at least two clear reasons or examples.`;
+  }
+  if (/(explain|describe|outline|illustrate|demonstrate|apply)/.test(verb)) {
+    const stems = diff === "challenging" ? [
+      `${capFirst(verb)} ${lowerPhrase} and illustrate your answer with a real-life Zambian example.`,
+      `In detail, ${verb} how ${lowerPhrase} applies within ${cleanSub}.`
+    ] : [
+      `${capFirst(verb)} ${lowerPhrase}.`,
+      `Briefly ${verb} ${lowerPhrase} using an example from ${cleanSub}.`
+    ];
+    return stems[idx % stems.length];
+  }
+  const fallbackStems = [
+    `Explain clearly what is meant by ${capPhrase} in ${cleanSub}.`,
+    `Describe one key way to apply ${lowerPhrase} in everyday life.`,
+    `State two important facts about ${lowerPhrase} studied under ${cleanSub}.`
+  ];
+  return fallbackStems[idx % fallbackStems.length];
+}
+function buildAssessmentTemplate(input) {
+  const units = flattenContext(input);
+  const totalMarks = Math.min(200, Math.max(10, Math.round(input.totalMarks || 50)));
+  const count = Math.min(40, Math.max(3, Math.round(input.questionCount || 10)));
+  const difficulty = input.difficulty || "standard";
+  const requestedTypes = uniqueNonEmpty(input.questionTypes ?? []);
+  const useFlexible = requestedTypes.length > 0;
+  const targets = [];
+  for (const unit of units) {
+    if (unit.outcomes.length > 0) {
+      for (const o of unit.outcomes) {
+        targets.push({ unit, outcome: o });
+      }
+    } else if (unit.contentAreas.length > 0) {
+      for (const c of unit.contentAreas) {
+        targets.push({ unit, outcome: c });
+      }
+    } else {
+      targets.push({ unit, outcome: unit.subTopic });
+    }
+  }
+  const sectionACount = Math.max(2, Math.floor(count * 0.5));
+  const sectionBCount = Math.max(2, count - sectionACount);
+  const sectionAMarks = sectionACount;
+  const sectionBMarks = Math.max(sectionBCount, totalMarks - sectionAMarks);
+  const perBMark = Math.max(1, Math.floor(sectionBMarks / sectionBCount));
+  const sectionA = Array.from({ length: sectionACount }, (_, idx) => {
+    const target = targets[idx % targets.length];
+    const cleanOutcome = stripSyllabusCode(target.outcome) || target.unit.subTopic;
+    return {
+      number: idx + 1,
+      question: phraseQuestionFromOutcome({
+        outcome: target.outcome,
+        subTopic: target.unit.subTopic,
+        mode: "mcq",
+        index: idx,
+        difficulty
+      }),
+      options: {
+        A: `[Correct answer matching: ${cleanOutcome}]`,
+        B: `[Distractor 1 \u2014 common misconception]`,
+        C: `[Distractor 2 \u2014 incomplete answer]`,
+        D: `[Distractor 3 \u2014 unrelated option]`
+      },
+      correctOption: "A",
+      explanation: `Linked to ${target.unit.topic} \u2014 ${target.unit.subTopic} (${target.unit.reference}). Replace options A\u2013D with exact choices before printing.`
+    };
+  });
+  const sectionB = Array.from({ length: sectionBCount }, (_, idx) => {
+    const target = targets[(idx + sectionACount) % targets.length];
+    const marks = idx === sectionBCount - 1 ? sectionBMarks - perBMark * (sectionBCount - 1) : perBMark;
+    const contentHint = target.unit.contentAreas.length > 0 ? ` Key content: ${target.unit.contentAreas.join(", ")}.` : "";
+    return {
+      number: idx + 1,
+      marks: Math.max(1, marks),
+      prompt: phraseQuestionFromOutcome({
+        outcome: target.outcome,
+        subTopic: target.unit.subTopic,
+        mode: "structured",
+        index: idx,
+        difficulty
+      }),
+      answerGuide: `Award marks for clearly addressing: ${stripSyllabusCode(target.outcome) || target.unit.subTopic}.${contentHint}`,
+      explanation: `Syllabus reference: ${target.unit.reference} \xB7 Difficulty: ${difficulty}.`
+    };
+  });
+  const flexibleItems = useFlexible ? Array.from({ length: count }, (_, idx) => {
+    const qType = requestedTypes[idx % requestedTypes.length];
+    const target = targets[idx % targets.length];
+    const baseMarks = Math.floor(totalMarks / count);
+    const marks = idx === count - 1 ? Math.max(1, totalMarks - baseMarks * (count - 1)) : Math.max(1, baseMarks);
+    const cleanOutcome = stripSyllabusCode(target.outcome) || target.unit.subTopic;
+    return {
+      number: idx + 1,
+      questionType: qType,
+      marks,
+      prompt: phraseQuestionFromOutcome({
+        outcome: target.outcome,
+        subTopic: target.unit.subTopic,
+        mode: qType,
+        index: idx,
+        difficulty
+      }),
+      options: qType === "mcq" ? [
+        `A. [Correct answer matching: ${cleanOutcome}]`,
+        "B. [Distractor 1]",
+        "C. [Distractor 2]",
+        "D. [Distractor 3]"
+      ] : qType === "true_false" ? ["TRUE", "FALSE"] : void 0,
+      linkedOutcome: target.outcome,
+      answerGuide: qType === "true_false" ? "Expected: TRUE (verify against your taught notes before printing)." : `Award up to ${marks} mark(s) for accurate points addressing: ${cleanOutcome}.`,
+      markingScheme: `1 mark per valid point / step (${marks} mark${marks === 1 ? "" : "s"} total).`
+    };
+  }) : void 0;
+  return {
+    kind: "assessment",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    examTitle: `${input.grade} ${input.subject} \u2014 ${input.term} Assessment`,
+    subject: input.subject,
+    grade: input.grade,
+    term: input.term,
+    framework: input.framework,
+    difficulty,
+    questionTypes: useFlexible ? requestedTypes : void 0,
+    durationLabel: totalMarks >= 60 ? "1 Hour 30 Minutes" : "1 Hour",
+    totalMarks,
+    instructions: [
+      "Answer ALL questions clearly in the spaces or answer booklet provided.",
+      "Show all your working for calculation or structured questions.",
+      "Questions were phrased directly from your syllabus outcomes (no AI used) \u2014 review answer choices and insert numerical values where bracketed before printing."
+    ],
+    sectionAMarks,
+    sectionBMarks,
+    sectionA,
+    sectionB,
+    flexibleItems
+  };
+}
+function buildLessonNotesTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const isCbc = input.framework === "CBC";
+  const allOutcomes = uniqueNonEmpty(units.flatMap((u) => u.outcomes));
+  const allContent = uniqueNonEmpty(units.flatMap((u) => u.contentAreas));
+  const allActivities = uniqueNonEmpty(units.flatMap((u) => u.activities));
+  const allSkillsValues = uniqueNonEmpty([
+    ...units.flatMap((u) => u.skillsValues),
+    ...units.flatMap((u) => u.values),
+    ...units.flatMap((u) => u.competences)
+  ]);
+  const allCrossCutting = uniqueNonEmpty(units.flatMap((u) => u.crossCuttingIssues));
+  const allAids = uniqueNonEmpty(units.flatMap((u) => u.aids));
+  const allRefs = uniqueNonEmpty(units.map((u) => u.reference));
+  const objectiveHeading = isCbc ? "1. Specific Competences & Expected Standards" : "1. Specific Learning Outcomes";
+  const keyConceptItems = [];
+  for (const u of units) {
+    keyConceptItems.push(`Topic: ${u.topic} \u2014 Sub-Topic: ${u.subTopic}`);
+    if (u.contentAreas.length > 0) {
+      for (const area of u.contentAreas) {
+        keyConceptItems.push(`\u2022 ${area}`);
+      }
+    } else if (u.outcomes.length > 0) {
+      for (const o of u.outcomes) {
+        keyConceptItems.push(`\u2022 Key point: ${stripSyllabusCode(o)}`);
+      }
+    } else {
+      keyConceptItems.push(
+        `\u2022 [Add key definitions, rules, or core facts for ${u.subTopic} from the Pupil's Book]`
+      );
+    }
+  }
+  if (input.customNotes?.trim()) {
+    keyConceptItems.push(`Teacher's note / local example: ${input.customNotes.trim()}`);
+  }
+  keyConceptItems.push(
+    `\u2022 [Add textbook page definitions, diagrams, or worked formulas for learners to copy]`
+  );
+  const exampleItems = units.map((u, idx) => {
+    const cleanFocus = stripSyllabusCode(u.outcomes[0] || u.subTopic);
+    return `Example ${idx + 1} (${u.subTopic}): Demonstrate step by step how to ${lowerFirst(cleanFocus)} using familiar Zambian examples on the chalkboard.`;
+  });
+  const activityItems = allActivities.length > 0 ? allActivities : [
+    `Pair / Group Discussion: Discuss key ideas of ${first.subTopic} and share one real-life example from your home or community.`,
+    `Guided Chalkboard Practice: Call 2\u20133 volunteers to work through an example on ${first.subTopic} while the class checks.`,
+    `Notebook Summary: Learners copy the main notes and highlight key terms neatly.`
+  ];
+  const reviewTargets = allOutcomes.length > 0 ? allOutcomes.slice(0, 5) : allContent.length > 0 ? allContent.slice(0, 5) : [first.subTopic];
+  const reviewQuestions = reviewTargets.map(
+    (target, idx) => `${idx + 1}. ${phraseQuestionFromOutcome({
+      outcome: target,
+      subTopic: first.subTopic,
+      mode: "review",
+      index: idx,
+      difficulty: input.difficulty || "standard"
+    })}`
+  );
+  const valuesItems = [];
+  if (allSkillsValues.length > 0) {
+    valuesItems.push(`Skills, Values & Competences: ${allSkillsValues.join("; ")}`);
+  }
+  if (allCrossCutting.length > 0) {
+    valuesItems.push(`Cross-Cutting Issues: ${allCrossCutting.join("; ")}`);
+  }
+  if (valuesItems.length === 0) {
+    valuesItems.push(
+      "Core classroom values: Active participation, teamwork, neat presentation, and critical thinking."
+    );
+  }
+  return {
+    kind: "lesson_notes",
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    teacherName: input.profile.teacherName || "Teacher Name",
+    subject: input.subject,
+    grade: input.grade,
+    framework: input.framework,
+    term: input.term,
+    year: input.academicYear,
+    topic: first.topic,
+    subTopic: first.subTopic,
+    title: `${input.grade} ${input.subject} \u2014 Lesson Notes: ${first.subTopic}`,
+    subtitle: `${input.framework} \xB7 ${input.term} ${input.academicYear} \xB7 Built from Syllabus (No AI)`,
+    summary: `Structured chalkboard lesson notes prepared directly from your selected ${input.framework} syllabus record(s) with no AI API calls. Click Edit to add textbook definitions, diagrams, and worked examples.`,
+    sections: [
+      {
+        heading: objectiveHeading,
+        items: allOutcomes.length > 0 ? allOutcomes.map(
+          (o) => isCbc ? o : `By the end of this lesson, learners should be able to: ${lowerFirst(stripSyllabusCode(o))}.`
+        ) : [`Understand and apply key concepts of ${first.subTopic}.`]
+      },
+      {
+        heading: "2. Key Concepts & Chalkboard Notes",
+        items: keyConceptItems
+      },
+      {
+        heading: "3. Worked Examples & Explanation Guide",
+        items: exampleItems
+      },
+      {
+        heading: "4. Learner Class Activity",
+        items: activityItems
+      },
+      {
+        heading: "5. Skills, Values & Cross-Cutting Issues",
+        items: valuesItems
+      },
+      {
+        heading: "6. Quick Exercise / Chalkboard Review Questions",
+        items: reviewQuestions
+      },
+      {
+        heading: "7. Teaching Aids & References",
+        items: [
+          `Teaching Aids: ${defaultMaterials(allAids)}`,
+          `References: ${allRefs.join("; ")} (add Pupil's Book & Teacher's Guide page numbers)`
+        ]
+      }
+    ],
+    tableColumns: ["Sub-Topic", "Core Outcome / Competence", "Class Activity", "Quick Check"],
+    tableRows: units.map((u, idx) => [
+      u.subTopic,
+      u.outcomes[0] ? stripSyllabusCode(u.outcomes[0]) : u.subTopic,
+      u.activities[0] || `Guided discussion & notes on ${u.subTopic}`,
+      phraseQuestionFromOutcome({
+        outcome: u.outcomes[0] || u.subTopic,
+        subTopic: u.subTopic,
+        mode: "review",
+        index: idx,
+        difficulty: input.difficulty || "standard"
+      })
+    ])
+  };
+}
+function makeStructuredHeader(input, kind, title, summary) {
+  const units = flattenContext(input);
+  const first = units[0];
+  return {
+    kind,
+    schoolName: input.profile.schoolName || "School Name",
+    schoolLogoDataUrl: input.schoolLogoDataUrl,
+    teacherName: input.profile.teacherName || "Teacher Name",
+    subject: input.subject,
+    grade: input.grade,
+    framework: input.framework,
+    term: input.term,
+    year: input.academicYear,
+    topic: first.topic,
+    subTopic: first.subTopic,
+    title,
+    subtitle: `${input.framework} \xB7 ${input.term} ${input.academicYear} \xB7 Built from Syllabus (No AI)`,
+    summary
+  };
+}
+function buildActivitySheetTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const allOutcomes = uniqueNonEmpty(units.flatMap((u) => u.outcomes));
+  const allAids = uniqueNonEmpty(units.flatMap((u) => u.aids));
+  const targets = allOutcomes.length > 0 ? allOutcomes.slice(0, 6) : uniqueNonEmpty(units.flatMap((u) => u.contentAreas)).slice(0, 6);
+  const taskTargets = targets.length > 0 ? targets : [first.subTopic];
+  const taskRows = taskTargets.map((target, idx) => {
+    const mode = idx === 0 ? "Warm-Up (Oral / Pair)" : idx % 3 === 1 ? "Individual Written" : idx % 3 === 2 ? "Group / Practical" : "Extension Challenge";
+    const prompt = phraseQuestionFromOutcome({
+      outcome: target,
+      subTopic: units[idx % units.length].subTopic,
+      mode: idx % 3 === 2 ? "practical" : idx === taskTargets.length - 1 ? "competency_based" : "short_answer",
+      index: idx,
+      difficulty: input.difficulty || "standard"
+    });
+    const marks = idx === 0 ? "2" : mode === "Extension Challenge" ? "5" : "4";
+    return [`Task ${idx + 1}`, prompt, mode, `[  / ${marks} ]`];
+  });
+  return {
+    ...makeStructuredHeader(
+      input,
+      "activity_sheet",
+      `${input.grade} ${input.subject} \u2014 Learner Activity Sheet: ${first.subTopic}`,
+      `Printable learner worksheet phrased directly from your selected ${input.framework} syllabus outcomes (no AI used). Add specific textbook diagrams or numerical values where bracketed before copying.`
+    ),
+    sections: [
+      {
+        heading: "Learner Details & Instructions",
+        items: [
+          "Learner Name: ______________________________   Class / Stream: __________   Date: ____________",
+          `Topic: ${first.topic}   |   Sub-Topic: ${first.subTopic}`,
+          "Read each task carefully before writing. Show all your steps neatly and work respectfully during pair or group tasks."
+        ]
+      },
+      {
+        heading: "Materials Needed",
+        items: allAids.length > 0 ? allAids : ["Exercise book / worksheet", "Pencil or pen", "Ruler", "Locally available materials as directed by the teacher"]
+      },
+      {
+        heading: "Guided Response Space & Self-Check",
+        items: [
+          "Task 1 Notes: ____________________________________________________________________________",
+          "Task 2\u20133 Working Space: __________________________________________________________________",
+          "Self-Check: [ ] I completed all tasks   [ ] I checked my spelling/units   [ ] I can explain one key idea learned today."
+        ]
+      },
+      {
+        heading: "Teacher's Quick Feedback",
+        items: [
+          "Performance Level: [ ] Exceeding  [ ] Meeting  [ ] Approaching  [ ] Below Expected",
+          "Comment / Next Step: _____________________________________________________________________"
+        ]
+      }
+    ],
+    tableColumns: ["Task", "Activity / Question", "Work Mode", "Score"],
+    tableRows: taskRows
+  };
+}
+function buildContentMapTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const allSkills = uniqueNonEmpty([
+    ...units.flatMap((u) => u.skillsValues),
+    ...units.flatMap((u) => u.values),
+    ...units.flatMap((u) => u.competences)
+  ]);
+  const allCrossCutting = uniqueNonEmpty(units.flatMap((u) => u.crossCuttingIssues));
+  const allRefs = uniqueNonEmpty(units.map((u) => u.reference));
+  return {
+    ...makeStructuredHeader(
+      input,
+      "content_map",
+      `${input.grade} ${input.subject} \u2014 Content Map (${first.topic})`,
+      `Curriculum concept hierarchy linking selected ${input.framework} topics, sub-topics, content areas, skills/values, cross-cutting issues, and assessment focus.`
+    ),
+    sections: [
+      {
+        heading: "1. Core Topic Overview",
+        items: uniqueNonEmpty(units.map((u) => `${u.topic} \u2192 ${u.subTopic}`))
+      },
+      {
+        heading: "2. Skills, Values & Competences Developed",
+        items: allSkills.length > 0 ? allSkills : ["Critical thinking and problem solving", "Collaboration and communication", "Neatness, accuracy, and responsibility"]
+      },
+      {
+        heading: "3. Cross-Cutting Issues & Real-Life Links",
+        items: allCrossCutting.length > 0 ? allCrossCutting : [`[Link ${first.topic} to relevant Zambian cross-cutting issues such as environment, entrepreneurship, or health]`]
+      },
+      {
+        heading: "4. Prior Knowledge & Progression Links",
+        items: [
+          `Builds on earlier ${input.subject} concepts introduced before ${first.topic}.`,
+          `Prepares ${input.grade} learners for assessments and higher-grade applications of ${first.topic}.`,
+          `Syllabus Reference(s): ${allRefs.join("; ")}`
+        ]
+      }
+    ],
+    tableColumns: [
+      "Topic",
+      "Sub-Topic",
+      "Key Concepts / Content",
+      input.framework === "CBC" ? "Competences & Values" : "Outcomes & Skills",
+      "Assessment Focus"
+    ],
+    tableRows: units.map((u) => [
+      u.topic,
+      u.subTopic,
+      u.contentAreas.join("; ") || u.outcomes.map((o) => stripSyllabusCode(o)).join("; ") || "[Add key concepts]",
+      uniqueNonEmpty([...u.skillsValues, ...u.values, ...u.competences]).join("; ") || "Problem solving, accuracy",
+      u.assessments.join("; ") || "Oral check, class exercise, practical task"
+    ])
+  };
+}
+function buildAnalysisGridTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const boys = input.profile.defaultBoys ?? 0;
+  const girls = input.profile.defaultGirls ?? 0;
+  const total = boys + girls;
+  return {
+    ...makeStructuredHeader(
+      input,
+      "analysis_grid",
+      `${input.grade} ${input.subject} \u2014 Results Analysis Grid`,
+      `Editable Zambian school results analysis sheet ready for entering actual test scores (no fake numbers invented). Enter learner counts per band and complete the remedial plan.`
+    ),
+    sections: [
+      {
+        heading: "1. Class & Assessment Summary (Fill In After Marking)",
+        items: [
+          `Assessment Title: [e.g., ${input.term} Mid-Term / End-of-Term Test]   |   Date Marked: ____________`,
+          `Enrolled: Boys ${boys || "__"} | Girls ${girls || "__"} | Total ${total || "__"}   |   Sat: Boys __ | Girls __ | Total __   |   Absent: __`,
+          "Highest Score: ____%   |   Lowest Score: ____%   |   Class Mean (Average): ____%   |   Pass Rate (\u226540%): ____%"
+        ]
+      },
+      {
+        heading: "2. Topic-Level Strengths & Weaknesses",
+        items: units.map(
+          (u) => `${u.subTopic}: Most learners mastered [___%]  |  Common error/gap: [________________]`
+        )
+      },
+      {
+        heading: "3. Action Plan & Remedial Follow-Up",
+        items: [
+          "Enrichment (75%\u2013100%): Assign peer-tutor roles and real-life extension tasks.",
+          "Targeted Revision (40%\u201354%): Re-teach missed steps in short starter drills.",
+          `Remedial Coaching (0%\u201339%): Schedule small-group support focused on ${first.subTopic} using concrete local aids.`,
+          "Prepared by: ________________________   HOD Verification: ________________________   Date: ____________"
+        ]
+      }
+    ],
+    tableColumns: ["Performance Band", "Score Range", "Boys", "Girls", "Total", "% of Class", "Action Plan"],
+    tableRows: [
+      ["Distinction / Exceeding", "75% \u2013 100%", "", "", "", "", "Enrichment & leadership tasks"],
+      ["Merit / Meeting", "55% \u2013 74%", "", "", "", "", "Continue guided practice"],
+      ["Pass / Approaching", "40% \u2013 54%", "", "", "", "", "Targeted revision exercises"],
+      ["Below Expected / Fail", "0% \u2013 39%", "", "", "", "", "Structured remedial support plan"],
+      ["TOTAL LEARNERS SAT", "0% \u2013 100%", "", "", "", "100%", "Compare Boys vs Girls pass rates"]
+    ]
+  };
+}
+function buildSbaTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const totalMarks = Math.min(200, Math.max(10, Math.round(input.totalMarks || 20)));
+  const isCbc = input.framework === "CBC";
+  const taskPrompt = phraseQuestionFromOutcome({
+    outcome: first.outcomes[0] || first.subTopic,
+    subTopic: first.subTopic,
+    mode: "competency_based",
+    index: 0,
+    difficulty: input.difficulty || "standard"
+  });
+  const halfMark = Math.max(1, Math.round(totalMarks * 0.25));
+  const criterionMarks = [
+    halfMark,
+    Math.max(1, Math.round(totalMarks * 0.3)),
+    Math.max(1, Math.round(totalMarks * 0.25)),
+    Math.max(1, totalMarks - halfMark - Math.round(totalMarks * 0.3) - Math.round(totalMarks * 0.25))
+  ];
+  return {
+    ...makeStructuredHeader(
+      input,
+      "sba",
+      `${input.grade} ${input.subject} \u2014 School Based Assessment (SBA)`,
+      `Structured ${input.framework} School Based Assessment task, evidence checklist, 4-level marking rubric, and moderation timeline built from your selected syllabus record.`
+    ),
+    sections: [
+      {
+        heading: "1. Assessment Task Overview",
+        items: [
+          `Topic: ${first.topic}   |   Sub-Topic: ${first.subTopic}   |   Total Marks: ${totalMarks}`,
+          `${isCbc ? "Target Competence" : "Target Outcome"}: ${first.outcomes[0] || `Demonstrate practical mastery of ${first.subTopic}.`}`,
+          `Task Prompt: ${taskPrompt}`
+        ]
+      },
+      {
+        heading: "2. Required Learner Evidence / Artifacts",
+        items: [
+          "[ ] Completed worksheet, project sheet, or practical observation record",
+          "[ ] Evidence of working steps, drawings, or community examples",
+          "[ ] Short oral or written reflection explaining what was learned"
+        ]
+      },
+      {
+        heading: "3. Administration & Moderation Timeline",
+        items: [
+          "Briefing & Launch Date: [Enter Date]   |   Check-in / Drafting Date: [Enter Date]",
+          "Final Submission Date: [Enter Date]   |   Internal Moderation (HOD): [Enter Date]",
+          "Recording: Enter final verified marks on the official SBA composite mark sheet."
+        ]
+      },
+      {
+        heading: "4. Verification & Sign-Off",
+        items: [
+          `Subject Teacher: ${input.profile.teacherName || "________________"}   Signature: ____________   Date: __________`,
+          "HOD / Moderator: ________________________   Signature: ____________   Date: __________"
+        ]
+      }
+    ],
+    tableColumns: [
+      "Criterion (Max Marks)",
+      "Exceeding (4)",
+      "Meeting (3)",
+      "Approaching (2)",
+      "Below Expected (1)"
+    ],
+    tableRows: [
+      [
+        `Understanding of Concept (${criterionMarks[0]})`,
+        "Accurate, thorough grasp of key concepts.",
+        "Clear understanding with minor gaps.",
+        "Partial understanding; needs prompts.",
+        "Limited grasp; requires re-teaching."
+      ],
+      [
+        `Application / Working (${criterionMarks[1]})`,
+        "Applies steps independently and accurately.",
+        "Applies steps correctly in most parts.",
+        "Applies some steps with guidance.",
+        "Struggles to apply required steps."
+      ],
+      [
+        `Evidence & Presentation (${criterionMarks[2]})`,
+        "Neat, complete, well-labelled evidence.",
+        "Complete and mostly well organized.",
+        "Incomplete or needs clearer layout.",
+        "Minimal or unclear evidence."
+      ],
+      [
+        `Reflection / Communication (${criterionMarks[3]})`,
+        "Explains reasoning clearly with examples.",
+        "Gives clear basic explanation.",
+        "Brief explanation with prompts.",
+        "Unable to explain steps clearly."
+      ]
+    ]
+  };
+}
+function buildRecordsOfWorkTemplate(input) {
+  const scheme = buildSchemeTemplate(input);
+  const first = scheme.rows.find((r) => !r.isMilestoneRow) || scheme.rows[0];
+  const weeksCount = scheme.rows.length;
+  return {
+    ...makeStructuredHeader(
+      input,
+      "records_of_work",
+      `${input.grade} ${input.subject} \u2014 Records of Work (${input.term} ${input.academicYear})`,
+      `Full ${weeksCount}-week termly Records of Work synced with your selected syllabus, dates, per-week subtopics, and Mid-Term / End-of-Term milestones. Update Status and Remarks every Friday after teaching.`
+    ),
+    sections: [
+      {
+        heading: "1. Term Coverage Tracking Summary",
+        items: [
+          `Teacher: ${input.profile.teacherName || "________________"}   |   TS No.: ${input.profile.tsNumber || "________"}   |   Periods/Week: ${input.lessonsPerWeek}`,
+          `Planned Weeks: ${weeksCount}   |   Planned Periods: ${input.availablePeriods}   |   Starting Topic: ${first?.topic || input.topic}`,
+          "Complete Status weekly: Taught / Partially Taught / Carried Forward / Revision / Assessment."
+        ]
+      },
+      {
+        heading: "2. Remedial & Catch-Up Log",
+        items: [
+          "Missed Lessons / Interruptions: [Record public holidays, sports days, or meetings and catch-up date]",
+          "Learners Needing Support: [List sub-topics and small-group remedial schedule]",
+          "End-of-Term HOD Remarks: _________________________________________________________________"
+        ]
+      }
+    ],
+    tableColumns: ["Week & Dates", "Topic & Sub-Topic", "Work Covered / Outcomes", "Status", "Remarks / Remedial", "HOD Sign"],
+    tableRows: scheme.rows.map((row) => [
+      `Week ${row.week}${row.date ? ` (${row.date})` : ""}`,
+      row.isMilestoneRow ? row.milestoneLabel || row.topic : `${row.topic} \u2014 ${row.subTopic}`,
+      (input.framework === "CBC" ? row.specificCompetences : row.specificOutcome) || row.content || "",
+      row.isMilestoneRow ? "Scheduled" : "Planned",
+      "",
+      ""
+    ])
+  };
+}
+function buildTeachingResourcesTemplate(input) {
+  const units = flattenContext(input);
+  const first = units[0];
+  const allAids = uniqueNonEmpty(units.flatMap((u) => u.aids));
+  const allRefs = uniqueNonEmpty(units.map((u) => u.reference));
+  const resourceRows = units.map((u) => {
+    const aids = u.aids.length > 0 ? u.aids : ["Chalkboard", "Manila chart", "Locally available concrete aids"];
+    return [
+      u.subTopic,
+      aids.join("; "),
+      u.aids.length > 0 ? "School / Local Community" : "Teacher-improvised (low cost)",
+      "[ ] Ready"
+    ];
+  });
+  return {
+    ...makeStructuredHeader(
+      input,
+      "teaching_resources",
+      `${input.grade} ${input.subject} \u2014 Teaching & Learning Resources`,
+      `Practical, low-cost resource planning checklist drawn from your selected ${input.framework} syllabus records, highlighting locally available Zambian classroom materials and inclusive alternatives.`
+    ),
+    sections: [
+      {
+        heading: "1. Locally Available & Improvised Materials",
+        items: allAids.length > 0 ? allAids : ["Bottle tops, stones, or sticks for counting/grouping", "Cardboard cutouts and scrap paper", "Recycled containers and local market samples"]
+      },
+      {
+        heading: "2. Visual Charts & Chalkboard Diagrams",
+        items: units.map(
+          (u) => `Manila chart / chalkboard visual: Key terms, steps, and summary diagram for ${u.subTopic}`
+        )
+      },
+      {
+        heading: "3. Inclusive & Low-Resource Alternatives",
+        items: [
+          "Use large high-contrast lettering on charts and chalkboard for learners with low vision.",
+          "Provide tactile/concrete objects so learners can touch, sort, and verify concepts directly.",
+          "Prepare one shared group set per 5\u20136 learners when school supplies are limited."
+        ]
+      },
+      {
+        heading: "4. Textbook & Syllabus References",
+        items: [
+          `Official Syllabus: ${allRefs.join("; ")}`,
+          `[Add ${input.subject} ${input.grade} Pupil's Book & Teacher's Guide titles and page numbers]`
+        ]
+      }
+    ],
+    tableColumns: ["Sub-Topic", "Resource / Material Needed", "Source (Local / School)", "Preparation Check"],
+    tableRows: resourceRows
+  };
+}
+function buildStructuredToolTemplate(input, kind) {
+  switch (kind) {
+    case "lesson_notes":
+      return buildLessonNotesTemplate(input);
+    case "activity_sheet":
+      return buildActivitySheetTemplate(input);
+    case "content_map":
+      return buildContentMapTemplate(input);
+    case "analysis_grid":
+      return buildAnalysisGridTemplate(input);
+    case "sba":
+      return buildSbaTemplate(input);
+    case "records_of_work":
+      return buildRecordsOfWorkTemplate(input);
+    case "teaching_resources":
+      return buildTeachingResourcesTemplate(input);
+  }
+}
+function buildDocumentFromTemplate(input) {
+  switch (input.type) {
+    case "scheme":
+      return buildSchemeTemplate(input);
+    case "lesson_plan":
+      return buildLessonPlanTemplate(input);
+    case "weekly_forecast":
+      return buildWeeklyForecastTemplate(input);
+    case "individual_work_plan":
+      return buildWorkPlanTemplate(input);
+    case "assessment":
+      return buildAssessmentTemplate(input);
+    default:
+      return buildStructuredToolTemplate(input, input.type);
+  }
+}
 
 // server.ts
 var __filename = fileURLToPath2(import.meta.url);
@@ -8643,7 +9993,7 @@ ${Array.from({ length: weeksCount }, (_, i) => {
       if (!assigned) {
         return `- Week ${wk}: [Leave BLANK / "" \u2014 topic to be selected by teacher]`;
       }
-      return assigned.isMilestone ? `- Week ${wk}: MILESTONE -> "${assigned.topic}" (set isMilestoneRow: true, milestoneLabel: "${assigned.topic}")` : `- Week ${wk}: "${assigned.topic}"`;
+      return assigned.isMilestone ? `- Week ${wk}: MILESTONE -> "${assigned.topic}" (set isMilestoneRow: true, milestoneLabel: "${assigned.topic}")` : `- Week ${wk}: "${assigned.topic}"${assigned.subTopic?.trim() ? ` \u2014 SUBTOPIC(S): "${assigned.subTopic.trim()}"` : ""}`;
     }).join("\n")}` : `NO per-week topics were pre-assigned by the teacher. DO NOT distribute all syllabus topics evenly across weeks. Only use selected topic(s): ${topic && !topic.toLowerCase().includes("teacher-selected") && !topic.toLowerCase().includes("full syllabus") ? `${topic}${subTopic ? ` (${subTopic})` : ""}` : 'leave unassigned teaching weeks blank ("") so the teacher can choose the exact topic per week'}.`;
     return `Generate a clean, practical Zambian SCHEME OF WORK in JSON with EXACTLY ${weeksCount} sequential rows (week 1 to ${weeksCount}) covering the 11 required columns:
 1. Week (week)
@@ -8807,57 +10157,69 @@ ${officialContext}
 ${contextBlock} ${notesBlock}
 Ensure every row in tableRows has the exact same length as tableColumns.`;
 }
-function handleGeminiError(res, err) {
-  console.error("Gemini API error:", err);
+function classifyGeminiHttpError(err) {
   const raw = err instanceof Error ? err.message : "Failed to generate curriculum document.";
   const low = raw.toLowerCase();
   if (low.includes("503") || low.includes("unavailable") || low.includes("overloaded")) {
-    res.status(503).json({
-      error: "The AI generation service is temporarily overloaded (HTTP 503). We automatically retried 3 times. Please wait a few seconds and try again.",
+    return {
+      status: 503,
+      error: "The AI service is temporarily busy (HTTP 503). Please wait a few seconds and retry, or click Build from Syllabus (No API) to create this document right away.",
       code: "AI_UNAVAILABLE_503",
       retryable: true
-    });
-    return;
+    };
   }
-  if (low.includes("429") || low.includes("resource_exhausted")) {
-    res.status(429).json({
-      error: "AI rate limit reached (HTTP 429). Please pause briefly and try generating again.",
+  if (low.includes("429") || low.includes("resource_exhausted") || low.includes("quota")) {
+    return {
+      status: 429,
+      error: "AI rate limit reached (HTTP 429). Wait briefly and try again, or click Build from Syllabus (No API) to finish immediately with no API call.",
       code: "AI_RATE_LIMIT",
       retryable: true
-    });
-    return;
+    };
   }
   if (low.includes("403") || low.includes("permission_denied")) {
-    res.status(403).json({
-      error: "AI API key lacks permission for this model. Verify your GEMINI_API_KEY in Settings > Secrets.",
+    return {
+      status: 403,
+      error: "Your GEMINI_API_KEY does not have permission for this model. Verify it in server environment settings (GEMINI_API_KEY), or use Build from Syllabus (No API).",
       code: "AI_PERMISSION_DENIED"
-    });
-    return;
+    };
   }
-  if (low.includes("api_key_invalid") || low.includes("invalid api key")) {
-    res.status(400).json({
-      error: "The configured GEMINI_API_KEY is invalid. Check your key in Settings > Secrets.",
+  if (low.includes("api_key_invalid") || low.includes("invalid api key") || low.includes("api key not valid") || /\b401\b/.test(raw)) {
+    return {
+      status: 400,
+      error: "The configured GEMINI_API_KEY is invalid. Update it in server environment settings (GEMINI_API_KEY), or click Build from Syllabus (No API).",
       code: "AI_KEY_INVALID"
-    });
-    return;
+    };
   }
   if (low.includes("timeout") || low.includes("etimedout") || low.includes("econnreset") || err instanceof Error && err.name === "AbortError") {
-    res.status(504).json({
-      error: "The AI service took too long to respond. Please try generating again.",
+    return {
+      status: 504,
+      error: "The AI service took too long to respond. Try fewer weeks/topics or click Build from Syllabus (No API) to finish instantly.",
       code: "AI_TIMEOUT",
       retryable: true
-    });
-    return;
+    };
   }
   if (err instanceof SyntaxError || low.includes("unexpected token") || low.includes("json")) {
-    res.status(502).json({
-      error: "The AI returned an incomplete or unreadable response. Please try generating again.",
+    return {
+      status: 502,
+      error: "The AI returned an incomplete or unreadable response. Please retry once, or click Build from Syllabus (No API).",
       code: "AI_INVALID_JSON",
       retryable: true
-    });
-    return;
+    };
   }
-  res.status(500).json({ error: raw, code: "AI_ERROR" });
+  return {
+    status: 500,
+    error: `${raw} You can retry or click Build from Syllabus (No API).`,
+    code: "AI_ERROR"
+  };
+}
+function handleGeminiError(res, err) {
+  console.error("Gemini API error:", err);
+  const classified = classifyGeminiHttpError(err);
+  res.status(classified.status).json({
+    error: classified.error,
+    code: classified.code,
+    ...classified.retryable ? { retryable: true } : {}
+  });
 }
 async function requireAuth(req, res, next) {
   const caller = await verifyAppCaller(req);
@@ -9164,7 +10526,10 @@ async function startServer() {
       }
       const ext = path6.extname(file.originalname || "").toLowerCase();
       if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
-        res.status(400).json({ error: "Unsupported file extension." });
+        res.status(400).json({
+          error: `Unsupported file type (${ext || "unknown"}). Please upload a PDF, DOCX, or XLSX syllabus file.`,
+          code: "UNSUPPORTED_UPLOAD_TYPE"
+        });
         return;
       }
       const safeOriginal = path6.basename(file.originalname).replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 140);
@@ -9251,8 +10616,10 @@ async function startServer() {
           }
         }
         console.error("Curriculum upload failed:", err);
+        const rawErr = err instanceof Error ? err.message : "";
         res.status(500).json({
-          error: err instanceof Error ? err.message : "Failed to process uploaded syllabus document. Please try again."
+          error: /exceljs/i.test(rawErr) ? "Excel (.xlsx) reading support is not installed on this server. Save your syllabus as CSV/JSON, install exceljs@4.4.0 on the host, or use Paste Topics." : rawErr ? `Failed to process syllabus file: ${rawErr}. Please check the file is not password-protected or corrupted, or use Paste Topics.` : "Failed to process uploaded syllabus document. Please try again or use Paste Topics.",
+          code: "UPLOAD_FAILED"
         });
       }
     }
@@ -9776,11 +11143,139 @@ async function startServer() {
   app.post("/api/planning/lesson-plans", handleDirectPlanPost("lesson_plan"));
   app.post("/api/planning/lesson-notes", handleDirectPlanPost("lesson_notes"));
   app.post("/api/planning/assessments", handleDirectPlanPost("assessment"));
+  app.post("/api/generate-template", requireAuth, async (req, res) => {
+    const body = req.body;
+    const type = body.type;
+    const framework = body.framework;
+    if (!type || !ALLOWED_DOC_TYPES.includes(type)) {
+      res.status(400).json({ error: "Invalid document type specified." });
+      return;
+    }
+    if (!framework || !ALLOWED_FRAMEWORKS.includes(framework)) {
+      res.status(400).json({ error: "Invalid curriculum framework (must be CBC or OBC)." });
+      return;
+    }
+    const rawTerm = body.profile?.currentTerm;
+    const safeTerm = rawTerm && ALLOWED_TERMS.includes(rawTerm) ? rawTerm : "Term 1";
+    const grade = clampStr(body.grade, 80, "Grade 5");
+    const subject = clampStr(body.subject, 100, "Mathematics");
+    const topic = clampStr(body.topic, 180, "");
+    const subTopic = clampStr(body.subTopic, 180, "");
+    const specificOutcome = clampStr(body.specificOutcome, 400, "") || void 0;
+    const assessmentSchedule = clampStr(body.assessmentSchedule, 200, "") || void 0;
+    const topicIds = Array.isArray(body.topicIds) ? body.topicIds.slice(0, 200).map((id) => clampStr(id, 120)).filter(Boolean) : void 0;
+    const subtopicIds = Array.isArray(body.subtopicIds) ? body.subtopicIds.slice(0, 400).map((id) => clampStr(id, 140)).filter(Boolean) : void 0;
+    const outcomeIds = Array.isArray(body.outcomeIds) ? body.outcomeIds.slice(0, 600).map((id) => clampStr(id, 160)).filter(Boolean) : void 0;
+    const serverTopicIds = topicIds?.filter((id) => !id.startsWith("synced-")) ?? [];
+    const serverDbContext = serverTopicIds.length > 0 || type === "scheme" && !topicIds?.length ? curriculumDb.getCurriculumContext({
+      framework,
+      grade,
+      subject,
+      topicIds: serverTopicIds.length ? serverTopicIds : void 0,
+      subtopicIds: subtopicIds?.length ? subtopicIds : void 0,
+      outcomeIds: outcomeIds?.length ? outcomeIds : void 0
+    }) : void 0;
+    const clientSyncedTopics = body.curriculumContext?.topics?.filter((t) => t.id.startsWith("synced-")) ?? [];
+    const dbContext = serverDbContext && serverDbContext.topics.length > 0 ? {
+      ...serverDbContext,
+      topics: [...serverDbContext.topics, ...clientSyncedTopics]
+    } : body.curriculumContext?.topics?.length ? body.curriculumContext : serverDbContext;
+    const safeLogo = sanitizeLogoDataUrl(body.profile?.schoolLogoDataUrl);
+    const weeksCount = clampInt(body.weeksCount, 4, 14, 13);
+    const lessonsPerWeek = clampInt(body.lessonsPerWeek, 1, 12, 5);
+    const availablePeriods = clampInt(body.availablePeriods, 1, 200, weeksCount * lessonsPerWeek);
+    const safeYear = clampStr(body.profile?.academicYear, 20, String((/* @__PURE__ */ new Date()).getFullYear()));
+    const schemeId = typeof body.schemeId === "string" ? clampStr(body.schemeId, 120) : void 0;
+    const forecastId = typeof body.forecastId === "string" ? clampStr(body.forecastId, 120) : void 0;
+    const lessonPlanId = typeof body.lessonPlanId === "string" ? clampStr(body.lessonPlanId, 120) : void 0;
+    const safeProfile = {
+      teacherName: clampStr(body.profile?.teacherName, 120, "Teacher Name"),
+      tsNumber: clampStr(body.profile?.tsNumber, 60, ""),
+      employeeNumber: clampStr(body.profile?.employeeNumber, 60, ""),
+      jobTitle: clampStr(body.profile?.jobTitle, 80, "Teacher"),
+      schoolName: clampStr(body.profile?.schoolName, 140, "School Name"),
+      district: clampStr(body.profile?.district, 80, ""),
+      province: clampStr(body.profile?.province, 80, ""),
+      department: clampStr(body.profile?.department, 100, ""),
+      defaultBoys: clampInt(body.profile?.defaultBoys, 0, 200, 0),
+      defaultGirls: clampInt(body.profile?.defaultGirls, 0, 200, 0),
+      academicYear: safeYear,
+      currentTerm: safeTerm
+    };
+    const ALLOWED_QTYPES = [
+      "mcq",
+      "true_false",
+      "fill_blank",
+      "short_answer",
+      "structured",
+      "practical",
+      "competency_based"
+    ];
+    const ALLOWED_DIFF = [
+      "foundational",
+      "standard",
+      "challenging",
+      "mixed"
+    ];
+    const questionTypes = Array.isArray(body.questionTypes) ? body.questionTypes.filter((q) => ALLOWED_QTYPES.includes(q)) : void 0;
+    const difficulty = body.difficulty && ALLOWED_DIFF.includes(body.difficulty) ? body.difficulty : "mixed";
+    const document = buildDocumentFromTemplate({
+      type,
+      framework,
+      grade,
+      subject,
+      term: safeTerm,
+      academicYear: safeYear,
+      topic,
+      subTopic,
+      specificOutcome,
+      assessmentSchedule,
+      weeksCount,
+      lessonsPerWeek,
+      availablePeriods,
+      termStartDate: clampStr(body.termStartDate, 20, "") || void 0,
+      weeklyTopicPlan: Array.isArray(body.weeklyTopicPlan) ? body.weeklyTopicPlan.slice(0, 14).map((w) => ({
+        week: clampInt(w?.week, 1, 14, 1),
+        topicId: typeof w?.topicId === "string" ? clampStr(w.topicId, 120) : void 0,
+        topic: clampStr(w?.topic, 180, ""),
+        subtopicIds: Array.isArray(w?.subtopicIds) ? w.subtopicIds.slice(0, 30).map((id) => clampStr(id, 140)).filter(Boolean) : void 0,
+        subTopic: typeof w?.subTopic === "string" ? clampStr(w.subTopic, 320, "") || void 0 : void 0,
+        isMilestone: Boolean(w?.isMilestone)
+      })) : void 0,
+      weekNumber: clampInt(body.weekNumber, 1, 14, 1),
+      dayOfWeek: clampStr(body.dayOfWeek, 20, "") || void 0,
+      durationMinutes: clampInt(body.durationMinutes, 20, 120, 40),
+      totalMarks: clampInt(body.totalMarks, 10, 200, 50),
+      questionCount: clampInt(body.questionCount, 3, 40, 12),
+      difficulty,
+      questionTypes,
+      classroomContext: Array.isArray(body.classroomContext) ? body.classroomContext.slice(0, 6).map((c) => clampStr(c, 80)).filter(Boolean) : [],
+      customNotes: clampStr(body.customNotes, 1e3, "") || void 0,
+      curriculumContext: dbContext,
+      profile: safeProfile,
+      schoolLogoDataUrl: safeLogo,
+      schemeId,
+      forecastId
+    });
+    res.json({
+      document,
+      generationMode: "template",
+      lineage: {
+        schemeId,
+        forecastId,
+        lessonPlanId,
+        weekNumber: clampInt(body.weekNumber, 1, 14, 1),
+        dayOfWeek: clampStr(body.dayOfWeek, 20, "") || void 0,
+        sourceTopicIds: dbContext?.topics.map((t) => t.id) ?? [],
+        sourceOutcomeIds: outcomeIds ?? []
+      }
+    });
+  });
   app.post("/api/generate", requireAuth, async (req, res) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: "GEMINI_API_KEY is not configured yet. Please add your Gemini API key in Settings > Secrets to generate AI documents. You can still browse the curriculum database, manage syllabi, and edit or print existing documents.",
+        error: "No valid GEMINI_API_KEY is configured on this server. Click Build from Syllabus (No API) to create this document immediately using your selected topics, or add a valid key in server environment settings (GEMINI_API_KEY).",
         code: "AI_NOT_CONFIGURED"
       });
       return;
@@ -9910,6 +11405,8 @@ async function startServer() {
           week: clampInt(raw?.week, 1, 14, 1),
           topicId: typeof raw?.topicId === "string" ? clampStr(raw.topicId, 120) : void 0,
           topic: clampStr(raw?.topic, 240, ""),
+          subtopicIds: Array.isArray(raw?.subtopicIds) ? raw.subtopicIds.slice(0, 30).map((id) => clampStr(id, 140)).filter(Boolean) : void 0,
+          subTopic: typeof raw?.subTopic === "string" ? clampStr(raw.subTopic, 320, "") || void 0 : void 0,
           isMilestone: Boolean(raw?.isMilestone)
         };
       }).filter((item) => item.topic.length > 0) : void 0,
@@ -10076,14 +11573,11 @@ data: ${JSON.stringify(data)}
         res.end();
       } catch (err) {
         console.error("Streaming Gemini API error:", err);
-        const raw = err instanceof Error ? err.message : "Failed to generate curriculum document.";
-        const low = raw.toLowerCase();
-        const isTimeout = low.includes("timeout") || low.includes("etimedout") || low.includes("econnreset") || err instanceof Error && err.name === "AbortError";
-        const message = low.includes("503") || low.includes("unavailable") || low.includes("overloaded") ? "The AI generation service is temporarily overloaded (HTTP 503). Please wait a few seconds and try again." : low.includes("429") || low.includes("resource_exhausted") ? "AI rate limit reached (HTTP 429). Please pause briefly and try generating again." : low.includes("403") || low.includes("permission_denied") ? "AI API key lacks permission for this model. Verify your GEMINI_API_KEY in Settings > Secrets." : low.includes("api_key_invalid") || low.includes("invalid api key") ? "The configured GEMINI_API_KEY is invalid. Check your key in Settings > Secrets." : isTimeout ? "The AI service took too long to respond. Please try generating again." : err instanceof SyntaxError || low.includes("unexpected token") || low.includes("json") ? "The AI returned an incomplete or unreadable response. Please try generating again." : raw;
+        const classified = classifyGeminiHttpError(err);
         sendEvent("error", {
-          error: message,
-          code: isTimeout ? "AI_TIMEOUT" : "AI_ERROR",
-          status: isTimeout ? 504 : 500
+          error: classified.error,
+          code: classified.code,
+          status: classified.status
         });
         res.end();
       } finally {
@@ -10120,7 +11614,7 @@ data: ${JSON.stringify(data)}
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: "GEMINI_API_KEY is not configured. Please add your key in Settings > Secrets.",
+        error: "No valid GEMINI_API_KEY is configured on this server, so automatic rewriting is unavailable. You can still edit every section manually using the Edit button.",
         code: "AI_NOT_CONFIGURED"
       });
       return;
