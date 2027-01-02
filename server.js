@@ -89,6 +89,9 @@ function parseJsonObject(value) {
   }
   return {};
 }
+function isUserSuspended(row) {
+  return row.profileJson?.accountStatus === "suspended";
+}
 function toSafeUser(row) {
   const p = row.profileJson || {};
   return {
@@ -112,6 +115,7 @@ function toSafeUser(row) {
     currentTerm: String(p.currentTerm || "Term 1"),
     ...typeof p.schoolLogoDataUrl === "string" ? { schoolLogoDataUrl: p.schoolLogoDataUrl } : {},
     showSchoolLogo: Boolean(p.showSchoolLogo),
+    accountStatus: isUserSuspended(row) ? "suspended" : "active",
     createdAt: row.createdAt,
     updatedAt: row.updatedAt
   };
@@ -520,8 +524,9 @@ var AppDatabase = class {
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const role = patch.role ?? existing.role;
     const isAdmin = role === "admin";
-    const schoolName = isAdmin ? "" : (patch.schoolName ?? existing.schoolName).trim().slice(0, 200);
-    const schoolId = isAdmin ? "" : sanitizeId(schoolName, "school");
+    const nextRawSchoolName = (patch.schoolName ?? existing.schoolName).trim().slice(0, 200);
+    const schoolName = isAdmin ? "" : nextRawSchoolName;
+    const schoolId = isAdmin ? "" : !schoolName && patch.allowEmptySchool ? "" : patch.schoolIdOverride ? sanitizeId(patch.schoolIdOverride, "school") : sanitizeId(schoolName, "school");
     const teacherName = (patch.teacherName ?? existing.teacherName).trim().slice(0, 150);
     const profileJson = { ...existing.profileJson, ...patch.profileJson || {} };
     const updated = {
@@ -553,6 +558,9 @@ var AppDatabase = class {
       store.users[uid] = updated;
       this.persistLocalStore();
     }
+    if (existing.schoolId && existing.schoolId !== schoolId) {
+      await this.removeSchoolMember(existing.schoolId, uid);
+    }
     if (!isAdmin && schoolId) {
       if (schoolId !== existing.schoolId) {
         const existingSchool = await this.getSchool(schoolId);
@@ -562,6 +570,7 @@ var AppDatabase = class {
             name: schoolName,
             district: String(profileJson.district || "Lusaka"),
             province: String(profileJson.province || "Lusaka"),
+            status: "active",
             ownerId: uid
           });
         }
@@ -572,7 +581,7 @@ var AppDatabase = class {
         displayName: teacherName,
         email: updated.email,
         role,
-        status: "active"
+        status: profileJson.accountStatus === "suspended" ? "inactive" : "active"
       });
     }
     return updated;
@@ -620,7 +629,20 @@ var AppDatabase = class {
       await this.revokeSession(rawToken);
       return null;
     }
-    return this.findUserByUid(session.uid);
+    const user = await this.findUserByUid(session.uid);
+    if (!user) return null;
+    if (isUserSuspended(user)) {
+      await this.revokeSession(rawToken);
+      return null;
+    }
+    if (user.role !== "admin" && user.schoolId) {
+      const school = await this.getSchool(user.schoolId);
+      if (school && school.data?.status === "suspended") {
+        await this.revokeSession(rawToken);
+        return null;
+      }
+    }
+    return user;
   }
   async revokeSession(rawToken) {
     await this.init();
@@ -634,7 +656,80 @@ var AppDatabase = class {
       this.persistLocalStore();
     }
   }
+  async revokeAllUserSessions(uid) {
+    await this.init();
+    if (!uid) return;
+    if (this.pool) {
+      await this.pool.execute("DELETE FROM sessions WHERE uid = ?", [uid]);
+    } else {
+      const store = this.ensureLocalStore();
+      for (const [key, sess] of Object.entries(store.sessions)) {
+        if (sess.uid === uid) delete store.sessions[key];
+      }
+      this.persistLocalStore();
+    }
+  }
+  async resetUserPassword(uid, newPassword) {
+    await this.init();
+    const existing = await this.findUserByUid(uid);
+    if (!existing) return false;
+    const passwordHash = hashPassword(newPassword);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.pool) {
+      await this.pool.execute(
+        "UPDATE users SET password_hash = ?, updated_at = ? WHERE uid = ?",
+        [passwordHash, now, uid]
+      );
+    } else {
+      const store = this.ensureLocalStore();
+      if (store.users[uid]) {
+        store.users[uid] = { ...store.users[uid], passwordHash, updatedAt: now };
+        this.persistLocalStore();
+      }
+    }
+    await this.revokeAllUserSessions(uid);
+    return true;
+  }
+  async deleteUserAccount(uid) {
+    await this.init();
+    const existing = await this.findUserByUid(uid);
+    if (!existing) return false;
+    await this.revokeAllUserSessions(uid);
+    if (this.pool) {
+      await this.pool.execute("DELETE FROM school_members WHERE uid = ?", [uid]);
+      await this.pool.execute("DELETE FROM subscriptions WHERE id = ?", [uid]);
+      await this.pool.execute("DELETE FROM users WHERE uid = ?", [uid]);
+    } else {
+      const store = this.ensureLocalStore();
+      for (const [key, member] of Object.entries(store.schoolMembers)) {
+        if (member.id === uid || member.data?.uid === uid) {
+          delete store.schoolMembers[key];
+        }
+      }
+      delete store.subscriptions[uid];
+      delete store.users[uid];
+      this.persistLocalStore();
+    }
+    return true;
+  }
   // ==================== SCHOOLS & MEMBERS ====================
+  async listSchools() {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query(
+        "SELECT * FROM schools ORDER BY updated_at DESC LIMIT 1000"
+      );
+      return rows.map((r) => ({
+        id: String(r.id),
+        data: parseJsonObject(r.data_json),
+        createdAt: toIso(r.created_at),
+        updatedAt: toIso(r.updated_at)
+      }));
+    }
+    return Object.values(this.ensureLocalStore().schools).sort(
+      (a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+    );
+  }
   async getSchool(id) {
     await this.init();
     if (this.pool) {
@@ -668,6 +763,56 @@ var AppDatabase = class {
       store.schools[id] = { id, data, createdAt: prev?.createdAt || now, updatedAt: now };
       this.persistLocalStore();
     }
+  }
+  async syncSchoolNameForUsers(schoolId, newName) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const safeName = newName.trim().slice(0, 200);
+    if (this.pool) {
+      const [result] = await this.pool.execute(
+        "UPDATE users SET school_name = ?, updated_at = ? WHERE school_id = ?",
+        [safeName, now, schoolId]
+      );
+      const affected = result.affectedRows;
+      return typeof affected === "number" ? affected : 0;
+    }
+    const store = this.ensureLocalStore();
+    let count = 0;
+    for (const [uid, user] of Object.entries(store.users)) {
+      if (user.schoolId === schoolId) {
+        store.users[uid] = { ...user, schoolName: safeName, updatedAt: now };
+        count++;
+      }
+    }
+    if (count > 0) this.persistLocalStore();
+    return count;
+  }
+  async deleteSchool(schoolId) {
+    await this.init();
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    if (this.pool) {
+      await this.pool.execute("DELETE FROM school_members WHERE school_id = ?", [schoolId]);
+      await this.pool.execute(
+        "UPDATE users SET school_id = ?, school_name = ?, updated_at = ? WHERE school_id = ?",
+        ["", "", now, schoolId]
+      );
+      const [res] = await this.pool.execute("DELETE FROM schools WHERE id = ?", [schoolId]);
+      const affected = res.affectedRows;
+      return (affected ?? 0) > 0;
+    }
+    const store = this.ensureLocalStore();
+    const existed = Boolean(store.schools[schoolId]);
+    delete store.schools[schoolId];
+    for (const [key, m] of Object.entries(store.schoolMembers)) {
+      if (m.schoolId === schoolId) delete store.schoolMembers[key];
+    }
+    for (const [uid, u] of Object.entries(store.users)) {
+      if (u.schoolId === schoolId) {
+        store.users[uid] = { ...u, schoolId: "", schoolName: "", updatedAt: now };
+      }
+    }
+    this.persistLocalStore();
+    return existed;
   }
   async listSchoolMembers(schoolId) {
     await this.init();
@@ -709,6 +854,22 @@ var AppDatabase = class {
         updatedAt: now
       };
       this.persistLocalStore();
+    }
+  }
+  async removeSchoolMember(schoolId, uid) {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute("DELETE FROM school_members WHERE school_id = ? AND uid = ?", [
+        schoolId,
+        uid
+      ]);
+    } else {
+      const store = this.ensureLocalStore();
+      const key = `${schoolId}::${uid}`;
+      if (store.schoolMembers[key]) {
+        delete store.schoolMembers[key];
+        this.persistLocalStore();
+      }
     }
   }
   // ==================== GENERIC OWNER-SCOPED COLLECTIONS ====================
@@ -1596,6 +1757,21 @@ function registerAppRoutes(app) {
         res.status(401).json({ error: "Incorrect email or password." });
         return;
       }
+      if (isUserSuspended(user)) {
+        res.status(403).json({
+          error: "This account has been suspended by the administrator. Please contact support to restore access."
+        });
+        return;
+      }
+      if (user.role !== "admin" && user.schoolId) {
+        const school = await appDb.getSchool(user.schoolId);
+        if (school && school.data?.status === "suspended") {
+          res.status(403).json({
+            error: `Access for ${String(school.data.name || user.schoolName || "your school")} is currently suspended by the administrator. Please contact support.`
+          });
+          return;
+        }
+      }
       const token = await appDb.createSession(user.uid);
       setSessionCookie(res, token, req);
       res.json({
@@ -1966,7 +2142,7 @@ function registerAppRoutes(app) {
           displayName: u.teacherName,
           email: u.email,
           role: u.role,
-          status: "active",
+          status: isUserSuspended(u) ? "inactive" : "active",
           createdAt: u.createdAt,
           updatedAt: u.updatedAt
         }))
@@ -2013,6 +2189,250 @@ function registerAppRoutes(app) {
       role,
       status
     });
+    res.json({ ok: true });
+  }));
+  app.patch("/api/admin/users/:uid", requireAdmin, asyncHandler(async (req, res) => {
+    const uid = String(req.params.uid || "").trim();
+    if (!uid || uid.length > 96) {
+      res.status(400).json({ error: "Valid user ID is required." });
+      return;
+    }
+    const existing = await appDb.findUserByUid(uid);
+    if (!existing) {
+      res.status(404).json({ error: "User account not found." });
+      return;
+    }
+    const b = req.body ?? {};
+    const isSelf = uid === req.appUser.uid;
+    let nextRole = existing.role;
+    if (b.role === "admin" || b.role === "teacher") {
+      if (isSelf && b.role !== "admin") {
+        res.status(400).json({ error: "You cannot remove your own admin role." });
+        return;
+      }
+      nextRole = b.role;
+    }
+    let nextAccountStatus = isUserSuspended(existing) ? "suspended" : "active";
+    if (b.accountStatus === "active" || b.accountStatus === "suspended") {
+      if (isSelf && b.accountStatus === "suspended") {
+        res.status(400).json({ error: "You cannot suspend your own account." });
+        return;
+      }
+      nextAccountStatus = b.accountStatus;
+    }
+    const nextTeacherName = typeof b.teacherName === "string" && b.teacherName.trim() ? b.teacherName.trim().slice(0, 150) : existing.teacherName;
+    const schoolProvided = typeof b.schoolName === "string";
+    const schoolIdProvided = typeof b.schoolId === "string";
+    let nextSchoolName = existing.schoolName;
+    let schoolIdOverride;
+    if (schoolIdProvided && b.schoolId) {
+      const targetSchool = await appDb.getSchool(sanitizeId(String(b.schoolId), "school"));
+      if (targetSchool) {
+        schoolIdOverride = targetSchool.id;
+        nextSchoolName = String(targetSchool.data?.name || b.schoolName || existing.schoolName).trim().slice(0, 200);
+      } else if (schoolProvided) {
+        nextSchoolName = String(b.schoolName).trim().slice(0, 200);
+      }
+    } else if (schoolProvided) {
+      nextSchoolName = String(b.schoolName).trim().slice(0, 200);
+    }
+    const updated = await appDb.updateUserProfile(uid, {
+      teacherName: nextTeacherName,
+      schoolName: nextSchoolName,
+      schoolIdOverride,
+      allowEmptySchool: schoolProvided || schoolIdProvided,
+      role: nextRole,
+      profileJson: {
+        accountStatus: nextAccountStatus
+      }
+    });
+    if (nextAccountStatus === "suspended") {
+      await appDb.revokeAllUserSessions(uid);
+    }
+    res.json({
+      user: updated ? { ...toSafeUser(updated), accountStatus: nextAccountStatus } : null
+    });
+  }));
+  app.post("/api/admin/users/:uid/reset-password", requireAdmin, asyncHandler(async (req, res) => {
+    const uid = String(req.params.uid || "").trim();
+    if (!uid || uid.length > 96) {
+      res.status(400).json({ error: "Valid user ID is required." });
+      return;
+    }
+    const b = req.body ?? {};
+    const newPassword = String(b.password || "");
+    if (newPassword.length < 8) {
+      res.status(400).json({ error: "New password must be at least 8 characters long." });
+      return;
+    }
+    if (newPassword.length > 200) {
+      res.status(400).json({ error: "Password is too long." });
+      return;
+    }
+    const ok = await appDb.resetUserPassword(uid, newPassword);
+    if (!ok) {
+      res.status(404).json({ error: "User account not found." });
+      return;
+    }
+    res.json({ ok: true });
+  }));
+  app.delete("/api/admin/users/:uid", requireAdmin, asyncHandler(async (req, res) => {
+    const uid = String(req.params.uid || "").trim();
+    if (!uid || uid.length > 96) {
+      res.status(400).json({ error: "Valid user ID is required." });
+      return;
+    }
+    if (uid === req.appUser.uid) {
+      res.status(400).json({ error: "You cannot delete your own admin account." });
+      return;
+    }
+    const ok = await appDb.deleteUserAccount(uid);
+    if (!ok) {
+      res.status(404).json({ error: "User account not found." });
+      return;
+    }
+    removeServerSubscription(uid);
+    res.json({ ok: true });
+  }));
+  app.get("/api/admin/schools", requireAdmin, asyncHandler(async (_req, res) => {
+    const [schoolDocs, users] = await Promise.all([appDb.listSchools(), appDb.listUsers()]);
+    const byId = /* @__PURE__ */ new Map();
+    for (const s of schoolDocs) {
+      byId.set(s.id, {
+        id: s.id,
+        name: String(s.data?.name || s.id),
+        district: String(s.data?.district || ""),
+        province: String(s.data?.province || ""),
+        status: s.data?.status === "suspended" ? "suspended" : "active",
+        maxTeachers: Math.max(1, Math.min(5e3, Math.round(Number(s.data?.maxTeachers) || 25))),
+        memberCount: 0,
+        activeCount: 0,
+        suspendedCount: 0,
+        ownerId: typeof s.data?.ownerId === "string" ? s.data.ownerId : void 0,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt
+      });
+    }
+    for (const u of users) {
+      if (u.role === "admin" || !u.schoolId) continue;
+      let entry = byId.get(u.schoolId);
+      if (!entry) {
+        entry = {
+          id: u.schoolId,
+          name: u.schoolName || u.schoolId,
+          district: String(u.profileJson?.district || ""),
+          province: String(u.profileJson?.province || ""),
+          status: "active",
+          maxTeachers: 25,
+          memberCount: 0,
+          activeCount: 0,
+          suspendedCount: 0,
+          createdAt: u.createdAt,
+          updatedAt: u.updatedAt
+        };
+        byId.set(u.schoolId, entry);
+      }
+      entry.memberCount++;
+      if (isUserSuspended(u)) entry.suspendedCount++;
+      else entry.activeCount++;
+    }
+    const items = Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
+    res.json({ items });
+  }));
+  app.post("/api/admin/schools", requireAdmin, asyncHandler(async (req, res) => {
+    const b = req.body ?? {};
+    const name = String(b.name || "").trim().slice(0, 200);
+    if (!name) {
+      res.status(400).json({ error: "School name is required." });
+      return;
+    }
+    const id = sanitizeId(String(b.id || name), "school");
+    const existing = await appDb.getSchool(id);
+    if (existing) {
+      res.status(409).json({ error: "A school with that name already exists." });
+      return;
+    }
+    const district = String(b.district || "").trim().slice(0, 120);
+    const province = String(b.province || "").trim().slice(0, 120);
+    const maxTeachers = Math.max(1, Math.min(5e3, Math.round(Number(b.maxTeachers) || 25)));
+    const status = b.status === "suspended" ? "suspended" : "active";
+    await appDb.upsertSchool(id, {
+      id,
+      name,
+      district,
+      province,
+      status,
+      maxTeachers,
+      ownerId: req.appUser.uid
+    });
+    res.status(201).json({
+      item: {
+        id,
+        name,
+        district,
+        province,
+        status,
+        maxTeachers,
+        memberCount: 0,
+        activeCount: 0,
+        suspendedCount: 0,
+        ownerId: req.appUser.uid
+      }
+    });
+  }));
+  app.patch("/api/admin/schools/:schoolId", requireAdmin, asyncHandler(async (req, res) => {
+    const schoolId = sanitizeId(String(req.params.schoolId || ""), "school");
+    const existing = await appDb.getSchool(schoolId);
+    const allUsers = await appDb.listUsers();
+    const matchingUsers = allUsers.filter((u) => u.role !== "admin" && u.schoolId === schoolId);
+    if (!existing && matchingUsers.length === 0) {
+      res.status(404).json({ error: "School not found." });
+      return;
+    }
+    const prevData = existing?.data || {};
+    const b = req.body ?? {};
+    const nextName = typeof b.name === "string" && b.name.trim() ? b.name.trim().slice(0, 200) : String(prevData.name || matchingUsers[0]?.schoolName || schoolId);
+    const nextDistrict = typeof b.district === "string" ? b.district.trim().slice(0, 120) : String(prevData.district || "");
+    const nextProvince = typeof b.province === "string" ? b.province.trim().slice(0, 120) : String(prevData.province || "");
+    const nextMaxTeachers = b.maxTeachers !== void 0 ? Math.max(1, Math.min(5e3, Math.round(Number(b.maxTeachers) || 25))) : Math.max(1, Math.min(5e3, Math.round(Number(prevData.maxTeachers) || 25)));
+    const nextStatus = b.status === "suspended" ? "suspended" : b.status === "active" ? "active" : prevData.status === "suspended" ? "suspended" : "active";
+    await appDb.upsertSchool(schoolId, {
+      ...prevData,
+      id: schoolId,
+      name: nextName,
+      district: nextDistrict,
+      province: nextProvince,
+      maxTeachers: nextMaxTeachers,
+      status: nextStatus
+    });
+    if (nextName !== String(prevData.name || "")) {
+      await appDb.syncSchoolNameForUsers(schoolId, nextName);
+    }
+    if (nextStatus === "suspended") {
+      await Promise.all(matchingUsers.map((u) => appDb.revokeAllUserSessions(u.uid)));
+    }
+    const activeCount = matchingUsers.filter((u) => !isUserSuspended(u)).length;
+    res.json({
+      item: {
+        id: schoolId,
+        name: nextName,
+        district: nextDistrict,
+        province: nextProvince,
+        status: nextStatus,
+        maxTeachers: nextMaxTeachers,
+        memberCount: matchingUsers.length,
+        activeCount,
+        suspendedCount: matchingUsers.length - activeCount
+      }
+    });
+  }));
+  app.delete("/api/admin/schools/:schoolId", requireAdmin, asyncHandler(async (req, res) => {
+    const schoolId = sanitizeId(String(req.params.schoolId || ""), "school");
+    const deleted = await appDb.deleteSchool(schoolId);
+    if (!deleted) {
+      res.status(404).json({ error: "School not found." });
+      return;
+    }
     res.json({ ok: true });
   }));
   app.post("/api/data/curriculum-mirror", requireAdmin, asyncHandler(async (req, res) => {
@@ -2076,6 +2496,7 @@ function registerAppRoutes(app) {
         role: u.role,
         schoolId: u.schoolId,
         schoolName: u.schoolName,
+        accountStatus: isUserSuspended(u) ? "suspended" : "active",
         createdAt: u.createdAt,
         updatedAt: u.updatedAt
       }))
@@ -5075,8 +5496,25 @@ function buildSeedDatabase() {
 var CurriculumDatabase = class {
   constructor() {
     this.persistenceHook = null;
+    this.cachePublished = null;
+    this.cachePublishedById = null;
+    this.cacheGrades = /* @__PURE__ */ new Map();
+    this.cacheSubjects = /* @__PURE__ */ new Map();
+    this.cacheTopics = /* @__PURE__ */ new Map();
+    this.cacheDiagnostics = /* @__PURE__ */ new Map();
     ensureDirs();
     this.data = this.load();
+  }
+  invalidateCache() {
+    this.cachePublished = null;
+    this.cachePublishedById = null;
+    this.cacheGrades.clear();
+    this.cacheSubjects.clear();
+    this.cacheTopics.clear();
+    this.cacheDiagnostics.clear();
+  }
+  getCacheToken() {
+    return `${this.data.version || 1}-${this.data.updatedAt || "0"}`;
   }
   setPersistenceHook(fn) {
     this.persistenceHook = fn;
@@ -5100,6 +5538,7 @@ var CurriculumDatabase = class {
         records: parsed.records,
         history: Array.isArray(parsed.history) ? parsed.history.slice(0, 500) : []
       };
+      this.invalidateCache();
       atomicWriteJson(DB_PATH, this.data);
       return true;
     } catch (err) {
@@ -5167,6 +5606,7 @@ var CurriculumDatabase = class {
   }
   save() {
     this.data.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.invalidateCache();
     atomicWriteJson(DB_PATH, this.data);
     if (this.persistenceHook) {
       try {
@@ -5177,9 +5617,18 @@ var CurriculumDatabase = class {
     }
   }
   publishedRecords() {
-    return this.data.records.filter(
-      (r) => r.status === "published" && r.isActive !== false
-    );
+    if (!this.cachePublished) {
+      this.cachePublished = this.data.records.filter(
+        (r) => r.status === "published" && r.isActive !== false
+      );
+    }
+    return this.cachePublished;
+  }
+  getPublishedById() {
+    if (!this.cachePublishedById) {
+      this.cachePublishedById = new Map(this.publishedRecords().map((r) => [r.id, r]));
+    }
+    return this.cachePublishedById;
   }
   // ==================== DUPLICATE DETECTION ====================
   findDuplicate(candidate) {
@@ -5220,6 +5669,9 @@ var CurriculumDatabase = class {
     ];
   }
   getGrades(framework) {
+    const cacheKey = framework || "ALL";
+    const cached = this.cacheGrades.get(cacheKey);
+    if (cached) return cached;
     const pub = this.publishedRecords().filter(
       (r) => framework ? r.framework === framework : true
     );
@@ -5242,6 +5694,7 @@ var CurriculumDatabase = class {
         });
       }
     }
+    this.cacheGrades.set(cacheKey, ordered);
     return ordered;
   }
   expandLegacySubject(subject) {
@@ -5265,6 +5718,9 @@ var CurriculumDatabase = class {
     );
   }
   getSubjects(framework, grade) {
+    const cacheKey = `${framework || "ALL"}::${(grade || "").trim().toLowerCase()}`;
+    const cached = this.cacheSubjects.get(cacheKey);
+    if (cached) return cached;
     const pub = this.publishedRecords().filter(
       (r) => framework ? r.framework === framework : true
     );
@@ -5294,7 +5750,7 @@ var CurriculumDatabase = class {
         }
       }
     }
-    return Array.from(subjectSet).map((name) => {
+    const result = Array.from(subjectSet).map((name) => {
       const exact = exactCounts.get(name) ?? 0;
       return {
         name,
@@ -5303,6 +5759,9 @@ var CurriculumDatabase = class {
         topicCount: exact
       };
     });
+    if (this.cacheSubjects.size > 200) this.cacheSubjects.clear();
+    this.cacheSubjects.set(cacheKey, result);
+    return result;
   }
   expandRecordTopics(rec) {
     const parts = splitTopicWithSubtopics(rec.topic, rec.subtopics);
@@ -5330,6 +5789,11 @@ var CurriculumDatabase = class {
   }
   getTopics(params) {
     const q = (params.q ?? "").trim().toLowerCase();
+    const cacheKey = !q ? `${params.framework || "ALL"}::${params.grade.trim().toLowerCase()}::${params.subject.trim().toLowerCase()}::${params.includeFallbackLevel ? "1" : "0"}` : null;
+    if (cacheKey) {
+      const cached = this.cacheTopics.get(cacheKey);
+      if (cached) return cached;
+    }
     const targetLevel = inferEducationLevel(params.grade);
     const pub = this.publishedRecords();
     const matchesQuery = (r) => {
@@ -5355,9 +5819,17 @@ var CurriculumDatabase = class {
       seenKeys.add(normalizeTitle(r.topic));
       return { ...r, matchScope: "level_shared" };
     }) : [];
-    return [...exact, ...levelShared];
+    const result = [...exact, ...levelShared];
+    if (cacheKey) {
+      if (this.cacheTopics.size > 300) this.cacheTopics.clear();
+      this.cacheTopics.set(cacheKey, result);
+    }
+    return result;
   }
   getSelectionDiagnostics(params) {
+    const cacheKey = `${params.framework || "ALL"}::${params.grade.trim().toLowerCase()}::${params.subject.trim().toLowerCase()}`;
+    const cached = this.cacheDiagnostics.get(cacheKey);
+    if (cached) return cached;
     const otherFw = params.framework === "CBC" ? "OBC" : params.framework === "OBC" ? "CBC" : void 0;
     let exactPublishedCount = 0;
     let draftCount = 0;
@@ -5383,17 +5855,20 @@ var CurriculumDatabase = class {
       }
     }
     const otherGradesWithSubject = Array.from(otherGradeCounts.entries()).map(([grade, count]) => ({ grade, count })).sort((a, b) => b.count - a.count).slice(0, 6);
-    return {
+    const result = {
       exactPublishedCount,
       draftCount,
       otherFrameworkCount,
       otherFramework: otherFw,
       otherGradesWithSubject
     };
+    if (this.cacheDiagnostics.size > 300) this.cacheDiagnostics.clear();
+    this.cacheDiagnostics.set(cacheKey, result);
+    return result;
   }
   getSubtopics(params) {
     const q = (params.q ?? "").trim().toLowerCase();
-    const byId = new Map(this.publishedRecords().map((r) => [r.id, r]));
+    const byId = this.getPublishedById();
     const out = [];
     const seenSubKeys = /* @__PURE__ */ new Set();
     for (const rawId of params.topicIds) {
@@ -5425,7 +5900,7 @@ var CurriculumDatabase = class {
     const results = [];
     const recordsToScan = (() => {
       if (params.topicIds?.length) {
-        const byId = new Map(this.publishedRecords().map((r) => [r.id, r]));
+        const byId = this.getPublishedById();
         const resolved = [];
         for (const rawId of params.topicIds) {
           const { baseId, partIndex } = parseVirtualTopicId(rawId);
@@ -6597,6 +7072,331 @@ function dedupeStrings(items) {
   }
   return out;
 }
+function splitPlanningItems(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return [];
+  return dedupeStrings(
+    clean.split(/\r?\n|;|(?:\s+[•●▪]\s+)/).map((part) => part.replace(/^[-•*●▪]+\s*/, "").trim()).filter((part) => part.length >= 2)
+  );
+}
+function detectTermHeading(text) {
+  const m = String(text ?? "").match(/\bterm\s*(1|2|3|i{1,3})\b/i);
+  if (!m) return void 0;
+  const token = m[1].toLowerCase();
+  if (token === "1" || token === "i") return "Term 1";
+  if (token === "2" || token === "ii") return "Term 2";
+  if (token === "3" || token === "iii") return "Term 3";
+  return void 0;
+}
+function detectEducationLevel(grade, fallbackText = "") {
+  const g = `${grade} ${fallbackText}`.toLowerCase();
+  if (/\bece\b|early childhood|nursery|reception/.test(g)) return "ECE";
+  if (/grade\s*[1-7]\b|primary/.test(g)) return "Primary";
+  if (/grade\s*(?:8|9)\b|form\s*[1-2]\b|junior secondary/.test(g)) return "Junior Secondary";
+  if (/grade\s*(?:10|11|12)\b|form\s*[3-6]\b|senior secondary|o-level|a-level/.test(g)) {
+    return "Senior Secondary";
+  }
+  return void 0;
+}
+function scoreHeaderRow(cells) {
+  const keywords = [
+    "topic",
+    "strand",
+    "unit",
+    "sub-topic",
+    "subtopic",
+    "sub-strand",
+    "outcome",
+    "competenc",
+    "objective",
+    "expected standard",
+    "content",
+    "knowledge",
+    "skill",
+    "value",
+    "activit",
+    "method",
+    "assessment",
+    "material",
+    "aid",
+    "resource",
+    "grade",
+    "form",
+    "term",
+    "code",
+    "cross-cutting"
+  ];
+  let score = 0;
+  for (const cell of cells) {
+    const low = cell.toLowerCase().trim();
+    if (!low || low.length > 60) continue;
+    if (keywords.some((k) => low.includes(k))) score++;
+  }
+  return score;
+}
+function decodeHtmlEntities(input) {
+  return input.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code) || 32));
+}
+function parseTableRowsIntoDrafts(params) {
+  const { rawRows, sourceName, sheetOrSectionLabel, hints } = params;
+  if (rawRows.length < 2) {
+    return { structured: [], tableTextLines: [] };
+  }
+  let headerIdx = 0;
+  let bestScore = -1;
+  const searchLimit = Math.min(rawRows.length, 10);
+  for (let i = 0; i < searchLimit; i++) {
+    const sc = scoreHeaderRow(rawRows[i]);
+    if (sc > bestScore) {
+      bestScore = sc;
+      headerIdx = i;
+    }
+  }
+  if (bestScore < 2) {
+    headerIdx = 0;
+  }
+  const headerRow = rawRows[headerIdx];
+  const headers = headerRow.map((h, idx) => h.trim() || `Column_${idx + 1}`);
+  const tableTextLines = [
+    `SECTION: ${sheetOrSectionLabel}`,
+    headers.join(" | ")
+  ];
+  const findCol = (patterns) => headers.findIndex((h) => {
+    const hl = h.toLowerCase();
+    return patterns.some((p) => hl.includes(p));
+  });
+  const topicIdx = findCol(["topic", "strand", "module", "theme", "unit title", "unit"]);
+  const subIdx = findCol(["sub-topic", "subtopic", "sub topic", "sub-strand", "substrand"]);
+  const codeIdx = findCol(["code", "ref", "number", "no."]);
+  const outcomeIdx = findCol([
+    "specific outcome",
+    "learning outcome",
+    "outcome",
+    "specific competenc",
+    "competenc",
+    "objective",
+    "expected standard"
+  ]);
+  const contentIdx = findCol(["content", "knowledge"]);
+  const skillsIdx = findCol(["skills", "skill"]);
+  const valuesIdx = findCol(["values", "value", "attitude"]);
+  const actIdx = findCol(["activit", "t/l method", "teaching method", "strategies", "strategy"]);
+  const assessIdx = findCol(["assessment", "criteria", "evaluation", "indicator"]);
+  const gradeIdx = findCol(["grade", "class", "level", "form"]);
+  const subjIdx = findCol(["subject", "learning area"]);
+  const fwIdx = findCol(["framework", "curriculum"]);
+  const termIdx = findCol(["term"]);
+  const matIdx = findCol(["material", "aid", "resource", "tlm"]);
+  const ccIdx = findCol(["cross-cutting", "cross cutting", "crosscutting", "emerging"]);
+  const grouped = /* @__PURE__ */ new Map();
+  let lastTopic = "";
+  let lastTopicCode = "";
+  let lastSubTopic = "";
+  let lastGrade = "";
+  let lastSubject = "";
+  let lastTerm = void 0;
+  let lastFw = void 0;
+  for (let r = headerIdx + 1; r < rawRows.length; r++) {
+    const cells = rawRows[r];
+    if (cells.every((v) => !v.trim())) continue;
+    tableTextLines.push(headers.map((_, i) => String(cells[i] ?? "").trim()).join(" | "));
+    if (topicIdx === -1) continue;
+    const rawTopicCell = String(cells[topicIdx] ?? "").trim();
+    const rawSubCell = subIdx >= 0 ? String(cells[subIdx] ?? "").trim() : "";
+    const rawGradeCell = gradeIdx >= 0 ? String(cells[gradeIdx] ?? "").trim() : "";
+    const rawSubjCell = subjIdx >= 0 ? String(cells[subjIdx] ?? "").trim() : "";
+    const rawTermCell = termIdx >= 0 ? String(cells[termIdx] ?? "").trim() : "";
+    const rawFwCell = fwIdx >= 0 ? String(cells[fwIdx] ?? "").trim() : "";
+    const rawCodeCell = codeIdx >= 0 ? String(cells[codeIdx] ?? "").trim() : "";
+    if (rawTopicCell && !rawSubCell && cells.filter((c) => c.trim()).length <= 2) {
+      const dividerGrade = parseGradeSectionHeading(rawTopicCell);
+      if (dividerGrade) {
+        lastGrade = dividerGrade;
+        continue;
+      }
+      const dividerTerm = detectTermHeading(rawTopicCell);
+      if (dividerTerm && rawTopicCell.length < 30) {
+        lastTerm = dividerTerm;
+        continue;
+      }
+    }
+    if (rawGradeCell) lastGrade = detectGrade(rawGradeCell, hints.grade);
+    if (rawSubjCell) lastSubject = detectSubject(rawSubjCell, hints.subject);
+    if (rawTermCell) lastTerm = detectTermHeading(rawTermCell) ?? lastTerm;
+    if (rawFwCell) lastFw = detectFramework(rawFwCell, hints.framework);
+    const effectiveTopic = rawTopicCell || lastTopic;
+    if (!effectiveTopic) continue;
+    if (rawTopicCell) {
+      lastTopic = rawTopicCell;
+      const codeMatch = rawTopicCell.match(/^(\d+(?:\.\d+)*)\s*[-–:.]?\s*/);
+      lastTopicCode = rawCodeCell || (codeMatch ? codeMatch[1] : "");
+      if (!rawSubCell) lastSubTopic = "";
+    }
+    const effectiveCode = rawCodeCell || lastTopicCode;
+    const effectiveSub = rawSubCell || lastSubTopic || effectiveTopic;
+    if (rawSubCell) lastSubTopic = rawSubCell;
+    const rowGrade = lastGrade || detectGrade(`${sourceName} ${sheetOrSectionLabel}`, hints.grade);
+    const rowGradeUncertain = !rowGrade;
+    const rowSubject = lastSubject || detectSubject(`${sourceName} ${sheetOrSectionLabel}`, hints.subject);
+    const rowFw = lastFw || detectFramework(`${sourceName} ${sheetOrSectionLabel}`, hints.framework);
+    const rowTerm = lastTerm ?? detectTermHeading(`${sheetOrSectionLabel} ${effectiveTopic}`);
+    const rowEduLevel = detectEducationLevel(rowGrade, `${sourceName} ${sheetOrSectionLabel}`);
+    const key = `${rowFw}::${rowGrade}::${rowSubject}::${effectiveCode || normalizeKeyPart(effectiveTopic)}`;
+    let draft = grouped.get(key);
+    if (!draft) {
+      draft = {
+        framework: rowFw,
+        educationLevel: rowEduLevel,
+        grade: rowGrade,
+        gradeUncertain: rowGradeUncertain,
+        subject: rowSubject,
+        term: rowTerm,
+        topicCode: effectiveCode,
+        topic: effectiveTopic,
+        subtopics: [],
+        competences: [],
+        values: [],
+        crossCuttingIssues: [],
+        recommendedAids: [],
+        sourceReference: `${sourceName} (${sheetOrSectionLabel}${effectiveCode ? `, Code ${effectiveCode}` : ""})`
+      };
+      grouped.set(key, draft);
+    }
+    if (!draft.term && rowTerm) draft.term = rowTerm;
+    if (!draft.educationLevel && rowEduLevel) draft.educationLevel = rowEduLevel;
+    const outcomeItems = outcomeIdx >= 0 ? splitPlanningItems(cells[outcomeIdx] ?? "") : [];
+    const contentItems = contentIdx >= 0 ? splitPlanningItems(cells[contentIdx] ?? "") : [];
+    const skillItems = skillsIdx >= 0 ? splitPlanningItems(cells[skillsIdx] ?? "") : [];
+    const valueItems = valuesIdx >= 0 ? splitPlanningItems(cells[valuesIdx] ?? "") : [];
+    const activityItems = actIdx >= 0 ? splitPlanningItems(cells[actIdx] ?? "") : [];
+    const assessItems = assessIdx >= 0 ? splitPlanningItems(cells[assessIdx] ?? "") : [];
+    const aidItems = matIdx >= 0 ? splitPlanningItems(cells[matIdx] ?? "") : [];
+    const ccItems = ccIdx >= 0 ? splitPlanningItems(cells[ccIdx] ?? "") : [];
+    draft.recommendedAids = dedupeStrings([...draft.recommendedAids ?? [], ...aidItems]);
+    draft.values = dedupeStrings([...draft.values ?? [], ...valueItems]);
+    draft.crossCuttingIssues = dedupeStrings([...draft.crossCuttingIssues ?? [], ...ccItems]);
+    draft.competences = dedupeStrings([...draft.competences ?? [], ...skillItems]);
+    let sub = draft.subtopics.find(
+      (s) => s.title.toLowerCase() === effectiveSub.toLowerCase()
+    );
+    if (!sub) {
+      sub = {
+        code: effectiveCode ? `${effectiveCode}.${draft.subtopics.length + 1}` : "",
+        title: effectiveSub,
+        outcomes: []
+      };
+      draft.subtopics.push(sub);
+    }
+    const combinedSkillsValues = dedupeStrings([...skillItems, ...valueItems]);
+    if (outcomeItems.length > 0) {
+      for (const desc of outcomeItems) {
+        if (!sub.outcomes.some((o) => o.description.toLowerCase() === desc.toLowerCase())) {
+          sub.outcomes.push({
+            code: sub.code ? `${sub.code}.${sub.outcomes.length + 1}` : "",
+            description: desc,
+            contentAreas: contentItems,
+            skillsValues: combinedSkillsValues,
+            suggestedActivities: activityItems,
+            assessmentGuidelines: assessItems
+          });
+        }
+      }
+    } else if (contentItems.length > 0 || combinedSkillsValues.length > 0 || activityItems.length > 0 || assessItems.length > 0) {
+      const existingOut = sub.outcomes[0];
+      if (existingOut) {
+        existingOut.contentAreas = dedupeStrings([
+          ...existingOut.contentAreas ?? [],
+          ...contentItems
+        ]);
+        existingOut.skillsValues = dedupeStrings([
+          ...existingOut.skillsValues ?? [],
+          ...combinedSkillsValues
+        ]);
+        existingOut.suggestedActivities = dedupeStrings([
+          ...existingOut.suggestedActivities ?? [],
+          ...activityItems
+        ]);
+        existingOut.assessmentGuidelines = dedupeStrings([
+          ...existingOut.assessmentGuidelines ?? [],
+          ...assessItems
+        ]);
+      } else {
+        sub.outcomes.push({
+          code: sub.code ? `${sub.code}.1` : "",
+          description: contentItems[0] || effectiveSub,
+          contentAreas: contentItems,
+          skillsValues: combinedSkillsValues,
+          suggestedActivities: activityItems,
+          assessmentGuidelines: assessItems
+        });
+      }
+    }
+  }
+  return { structured: Array.from(grouped.values()), tableTextLines };
+}
+function summarizeExtractionDetails(records) {
+  let subtopics = 0;
+  let outcomes = 0;
+  let contentCount = 0;
+  let activitiesCount = 0;
+  let skillsValuesCount = 0;
+  let aidsCount = 0;
+  const terms = /* @__PURE__ */ new Set();
+  for (const r of records) {
+    if (r.term) terms.add(r.term);
+    aidsCount += r.recommendedAids?.length ?? 0;
+    skillsValuesCount += (r.values?.length ?? 0) + (r.competences?.length ?? 0);
+    for (const s of r.subtopics ?? []) {
+      subtopics++;
+      for (const o of s.outcomes ?? []) {
+        outcomes++;
+        contentCount += o.contentAreas?.length ?? 0;
+        activitiesCount += o.suggestedActivities?.length ?? 0;
+        skillsValuesCount += o.skillsValues?.length ?? 0;
+      }
+    }
+  }
+  const bits = [`${subtopics} sub-topic(s)`, `${outcomes} outcome(s)/competence(s)`];
+  if (contentCount > 0) bits.push(`${contentCount} content item(s)`);
+  if (skillsValuesCount > 0) bits.push(`${skillsValuesCount} skill/value tag(s)`);
+  if (activitiesCount > 0) bits.push(`${activitiesCount} activity note(s)`);
+  if (aidsCount > 0) bits.push(`${aidsCount} teaching aid(s)`);
+  if (terms.size > 0) bits.push(`terms: ${Array.from(terms).sort().join(", ")}`);
+  return bits.join(", ");
+}
+function parseDocxHtmlTables(html, filename, hints) {
+  const tableMatches = html.match(/<table\b[\s\S]*?<\/table>/gi) ?? [];
+  const allStructured = [];
+  const tableTextParts = [];
+  tableMatches.forEach((tableHtml, tIdx) => {
+    const rowMatches = tableHtml.match(/<tr\b[\s\S]*?<\/tr>/gi) ?? [];
+    const rawRows = [];
+    for (const tr of rowMatches) {
+      const cellMatches = tr.match(/<(?:td|th)\b[\s\S]*?<\/(?:td|th)>/gi) ?? [];
+      const cells = cellMatches.map(
+        (cell) => decodeHtmlEntities(
+          cell.replace(/<\/?(?:p|div|li|br)\b[^>]*>/gi, "\n").replace(/<[^>]+>/g, "")
+        ).replace(/[ \t]+/g, " ").replace(/\n\s*\n/g, "\n").trim()
+      );
+      if (cells.some((c) => c.length > 0)) {
+        rawRows.push(cells);
+      }
+    }
+    if (rawRows.length < 2) return;
+    const { structured, tableTextLines } = parseTableRowsIntoDrafts({
+      rawRows,
+      sourceName: filename,
+      sheetOrSectionLabel: `Table ${tIdx + 1}`,
+      hints
+    });
+    if (tableTextLines.length > 0) tableTextParts.push(tableTextLines.join("\n"));
+    if (structured.length > 0) allStructured.push(...structured);
+  });
+  return {
+    structured: mergeDraftRecords(allStructured),
+    tableTextParts
+  };
+}
 function mergeDraftRecords(list) {
   const byKey = /* @__PURE__ */ new Map();
   const order = [];
@@ -6639,6 +7439,12 @@ function mergeDraftRecords(list) {
     }
     if (!existing.topicCode && draft.topicCode) {
       existing.topicCode = draft.topicCode.trim();
+    }
+    if (!existing.term && draft.term) {
+      existing.term = draft.term;
+    }
+    if (!existing.educationLevel && draft.educationLevel) {
+      existing.educationLevel = draft.educationLevel;
     }
     if (topicTitle.length > existing.topic.length && !existing.topic.includes("\u2014")) {
       existing.topic = topicTitle;
@@ -6853,101 +7659,23 @@ async function parseSpreadsheetBuffer(buffer, filename, hints) {
       }
     });
     if (rawRows.length === 0) continue;
-    const headerRow = rawRows[0];
-    const headers = headerRow.map((h, idx) => h || `Column_${idx + 1}`);
-    const rows = rawRows.slice(1).map((cells) => {
-      const obj = {};
-      for (let i = 0; i < headers.length; i++) {
-        obj[headers[i]] = cells[i] ?? "";
-      }
-      return obj;
+    const { structured, tableTextLines } = parseTableRowsIntoDrafts({
+      rawRows,
+      sourceName: filename,
+      sheetOrSectionLabel: sheetName,
+      hints
     });
-    if (rows.length === 0) continue;
-    textParts.push(`SHEET: ${sheetName}`);
-    textParts.push(headers.join(" | "));
-    const findCol = (patterns) => headers.find((h) => {
-      const hl = h.toLowerCase();
-      return patterns.some((p) => hl.includes(p));
-    });
-    const topicCol = findCol(["topic", "strand", "module", "theme", "unit title", "unit"]);
-    const subCol = findCol(["sub-topic", "subtopic", "sub topic", "sub-strand", "substrand"]);
-    const codeCol = findCol(["code", "ref", "number", "no."]);
-    const outcomeCol = findCol(["outcome", "competenc", "objective", "expected standard"]);
-    const contentCol = findCol(["content", "knowledge"]);
-    const skillsCol = findCol(["skill", "value"]);
-    const actCol = findCol(["activit"]);
-    const assessCol = findCol(["assessment", "standard"]);
-    const gradeCol = findCol(["grade", "class", "level", "form"]);
-    const subjCol = findCol(["subject"]);
-    const fwCol = findCol(["framework", "curriculum"]);
-    const matCol = findCol(["material", "aid", "resource"]);
-    for (const row of rows) {
-      const lineValues = headers.map((h) => String(row[h] ?? "").trim());
-      if (lineValues.every((v) => !v)) continue;
-      textParts.push(lineValues.join(" | "));
-      if (!topicCol) continue;
-      const rawTopic = String(row[topicCol] ?? "").trim();
-      if (!rawTopic) continue;
-      const rowGrade = gradeCol && row[gradeCol] ? detectGrade(String(row[gradeCol]), hints.grade) : detectGrade(`${filename} ${sheetName}`, hints.grade);
-      const rowGradeUncertain = !rowGrade;
-      const rowSubject = subjCol && row[subjCol] ? detectSubject(String(row[subjCol]), hints.subject) : detectSubject(`${filename} ${sheetName}`, hints.subject);
-      const rowFw = fwCol && row[fwCol] ? detectFramework(String(row[fwCol]), hints.framework) : detectFramework(`${filename} ${sheetName}`, hints.framework);
-      const codeFromCell = codeCol ? String(row[codeCol] ?? "").trim() : "";
-      const codeMatch = rawTopic.match(/^(\d+(?:\.\d+)*)\s*[-–:.]?\s*/);
-      const topicCode = codeFromCell || (codeMatch ? codeMatch[1] : "");
-      const key = `${rowFw}::${rowGrade}::${rowSubject}::${topicCode || normalizeKeyPart(rawTopic)}`;
-      let draft = grouped.get(key);
-      if (!draft) {
-        draft = {
-          framework: rowFw,
-          grade: rowGrade,
-          gradeUncertain: rowGradeUncertain,
-          subject: rowSubject,
-          topicCode,
-          topic: rawTopic,
-          subtopics: [],
-          competences: [],
-          values: [],
-          crossCuttingIssues: [],
-          recommendedAids: [],
-          sourceReference: `${filename} (${sheetName}${topicCode ? `, Code ${topicCode}` : ""})`
-        };
-        grouped.set(key, draft);
+    if (tableTextLines.length > 0) {
+      textParts.push(...tableTextLines);
+    } else {
+      textParts.push(`SHEET: ${sheetName}`);
+      for (const r of rawRows) {
+        textParts.push(r.join(" | "));
       }
-      const subTitle = subCol ? String(row[subCol] ?? "").trim() : rawTopic;
-      const outcomeDesc = outcomeCol ? String(row[outcomeCol] ?? "").trim() : "";
-      const content = contentCol ? String(row[contentCol] ?? "").trim() : "";
-      const skills = skillsCol ? String(row[skillsCol] ?? "").trim() : "";
-      const acts = actCol ? String(row[actCol] ?? "").trim() : "";
-      const assess = assessCol ? String(row[assessCol] ?? "").trim() : "";
-      const mats = matCol ? String(row[matCol] ?? "").trim() : "";
-      if (mats && !draft.recommendedAids?.includes(mats)) {
-        draft.recommendedAids = [...draft.recommendedAids ?? [], mats];
-      }
-      if (skills && !draft.competences?.includes(skills)) {
-        draft.competences = [...draft.competences ?? [], skills];
-      }
-      let sub = draft.subtopics.find(
-        (s) => s.title.toLowerCase() === (subTitle || rawTopic).toLowerCase()
-      );
-      if (!sub) {
-        sub = {
-          code: topicCode ? `${topicCode}.${draft.subtopics.length + 1}` : "",
-          title: subTitle || rawTopic,
-          outcomes: []
-        };
-        draft.subtopics.push(sub);
-      }
-      if (outcomeDesc) {
-        sub.outcomes.push({
-          code: sub.code ? `${sub.code}.${sub.outcomes.length + 1}` : "",
-          description: outcomeDesc,
-          contentAreas: content ? [content] : [],
-          skillsValues: skills ? [skills] : [],
-          suggestedActivities: acts ? [acts] : [],
-          assessmentGuidelines: assess ? [assess] : []
-        });
-      }
+    }
+    for (const draft of structured) {
+      const k = `${draft.framework}::${draft.grade}::${draft.subject}::${draft.topicCode || normalizeKeyPart(draft.topic)}`;
+      grouped.set(k, draft);
     }
   }
   return {
@@ -6964,7 +7692,8 @@ ${text.slice(0, 3e3)}`, hints.subject);
   const filenameGrade = normalizeGradeLabel(filename);
   const hintGrade = hints.grade ? normalizeGradeLabel(hints.grade) ?? hints.grade.trim() : null;
   let currentGrade = multiGrade ? filenameGrade : hintGrade ?? normalizeGradeLabel(text.slice(0, 2e3));
-  const lines = text.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim()).filter((l) => l.length >= 3 && l.length <= 320);
+  let currentTerm = detectTermHeading(filename) ?? detectTermHeading(text.slice(0, 1e3));
+  const lines = text.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim()).filter((l) => l.length >= 3 && l.length <= 360);
   const drafts = [];
   let currentTopic = null;
   let currentSub = null;
@@ -6980,6 +7709,21 @@ ${text.slice(0, 3e3)}`, hints.subject);
       currentTopic.subtopics.push(currentSub);
     }
     return currentSub;
+  };
+  const ensureTargetOutcome = () => {
+    const sub = ensureCurrentSub();
+    if (!sub) return null;
+    if (sub.outcomes.length === 0) {
+      sub.outcomes.push({
+        code: sub.code ? `${sub.code}.1` : "",
+        description: sub.title,
+        contentAreas: [],
+        skillsValues: [],
+        suggestedActivities: [],
+        assessmentGuidelines: []
+      });
+    }
+    return sub.outcomes[sub.outcomes.length - 1];
   };
   const pushOutcomeText = (descRaw, code = "") => {
     const sub = ensureCurrentSub();
@@ -6997,40 +7741,94 @@ ${text.slice(0, 3e3)}`, hints.subject);
       });
     }
   };
-  const pushCompetenceText = (compRaw) => {
+  const pushPlanningDetail = (section, raw) => {
     if (!currentTopic) return;
-    const comp = compRaw.replace(/^[-•*●▪]+\s*/, "").trim();
-    if (comp.length < 3) return;
-    const list = currentTopic.competences ?? [];
-    if (!list.some((c) => c.toLowerCase() === comp.toLowerCase())) {
-      currentTopic.competences = [...list, comp];
+    const clean = raw.replace(/^[-•*●▪]+\s*/, "").trim();
+    if (clean.length < 2) return;
+    if (section === "outcome") {
+      pushOutcomeText(clean);
+      return;
     }
-    if (framework === "CBC") {
-      pushOutcomeText(comp);
+    if (section === "competence") {
+      currentTopic.competences = dedupeStrings([...currentTopic.competences ?? [], clean]);
+      if (framework === "CBC") pushOutcomeText(clean);
+      return;
+    }
+    if (section === "values") {
+      currentTopic.values = dedupeStrings([...currentTopic.values ?? [], clean]);
+      const out2 = ensureTargetOutcome();
+      if (out2) out2.skillsValues = dedupeStrings([...out2.skillsValues ?? [], clean]);
+      return;
+    }
+    if (section === "crosscutting") {
+      currentTopic.crossCuttingIssues = dedupeStrings([
+        ...currentTopic.crossCuttingIssues ?? [],
+        clean
+      ]);
+      return;
+    }
+    if (section === "aids") {
+      currentTopic.recommendedAids = dedupeStrings([...currentTopic.recommendedAids ?? [], clean]);
+      return;
+    }
+    const out = ensureTargetOutcome();
+    if (!out) return;
+    if (section === "content") {
+      out.contentAreas = dedupeStrings([...out.contentAreas ?? [], clean]);
+    } else if (section === "skills") {
+      currentTopic.competences = dedupeStrings([...currentTopic.competences ?? [], clean]);
+      out.skillsValues = dedupeStrings([...out.skillsValues ?? [], clean]);
+    } else if (section === "activity") {
+      out.suggestedActivities = dedupeStrings([...out.suggestedActivities ?? [], clean]);
+    } else if (section === "assessment") {
+      out.assessmentGuidelines = dedupeStrings([...out.assessmentGuidelines ?? [], clean]);
     }
   };
-  const OUTCOME_HEADING_RE = /^(?:specific\s+(?:learning\s+)?outcomes?|learning\s+outcomes?|instructional\s+objectives?|specific\s+objectives?|objectives?|expected\s+standards?|outcomes?)\s*[:–-]?\s*(.*)$/i;
+  const OUTCOME_HEADING_RE = /^(?:specific\s+(?:learning\s+)?outcomes?|learning\s+outcomes?|instructional\s+objectives?|specific\s+objectives?|objectives?|expected\s+standards?|outcomes?)\s*[:–-]\s*(.*)$/i;
+  const OUTCOME_SOLO_RE = /^(?:specific\s+(?:learning\s+)?outcomes?|learning\s+outcomes?|instructional\s+objectives?|specific\s+objectives?|expected\s+standards?)$/i;
   const COMPETENCE_HEADING_RE = /^(?:specific\s+competenc(?:e|ies)|core\s+competenc(?:e|ies)|competenc(?:e|ies))\s*[:–-]?\s*(.*)$/i;
-  const BULLET_LINE_RE = /^(?:[-•*●▪]+|\d+\)|[a-z]\))\s+(.{4,300})$/i;
+  const SECTION_PATTERNS = [
+    { section: "content", re: /^(?:content(?:\s+areas?)?|knowledge(?:\s+and\s+concepts?)?|key\s+concepts?)\s*[:–-]?\s*(.*)$/i },
+    { section: "skills", re: /^(?:skills(?:\s+and\s+processes?)?|process\s+skills)\s*[:–-]?\s*(.*)$/i },
+    { section: "values", re: /^(?:values(?:\s+and\s+attitudes?)?|attitudes?(?:\s+and\s+values?)?|skills\s*[&/]\s*values)\s*[:–-]?\s*(.*)$/i },
+    { section: "activity", re: /^(?:suggested\s+activities|learning\s+activities|t\/l\s+(?:activities|methods)|teaching\s+(?:and\s+learning\s+)?(?:activities|methods|strategies)|activities)\s*[:–-]?\s*(.*)$/i },
+    { section: "assessment", re: /^(?:assessment(?:\s+(?:guidelines?|criteria|methods?|standards?))?|evaluation)\s*[:–-]?\s*(.*)$/i },
+    { section: "aids", re: /^(?:teaching\s+(?:and\s+learning\s+)?(?:aids|materials|resources)|recommended\s+(?:aids|materials|resources)|materials|tlms?|resources)\s*[:–-]?\s*(.*)$/i },
+    { section: "crosscutting", re: /^(?:cross[- ]cutting\s+(?:issues?|themes?)|emerging\s+issues?)\s*[:–-]?\s*(.*)$/i }
+  ];
+  const BULLET_LINE_RE = /^(?:[-•*●▪]+|\d+\)|[a-z]\))\s+(.{3,320})$/i;
+  const TOC_LINE_RE = /\.{3,}\s*\d+\s*$/;
   for (const line of lines) {
+    if (TOC_LINE_RE.test(line)) continue;
     const headingGrade = parseGradeSectionHeading(line);
     if (headingGrade) {
       currentGrade = headingGrade;
       activeListSection = null;
       continue;
     }
+    if (/^term\s*(?:1|2|3|i{1,3})\b/i.test(line) && line.length <= 45) {
+      const detectedTerm = detectTermHeading(line);
+      if (detectedTerm) {
+        currentTerm = detectedTerm;
+        if (currentTopic && !currentTopic.term) currentTopic.term = detectedTerm;
+        continue;
+      }
+    }
     const resolvedGrade = currentGrade || (!multiGrade ? hintGrade || "" : "");
     const isGradeUncertain = !resolvedGrade;
+    const resolvedEduLevel = detectEducationLevel(resolvedGrade, filename);
     const labeledTopic = line.match(
-      /^(?:TOPIC|UNIT|MODULE|STRAND|THEME)\s+(\d+(?:\.\d+)*)\s*[:–-]\s*(.{3,140})$/i
+      /^(?:TOPIC|UNIT|MODULE|STRAND|THEME)\s+(\d+(?:\.\d+)*|[IVX]+)\s*[:–-]\s*(.{3,160})$/i
     );
     if (labeledTopic) {
       if (currentTopic) drafts.push(currentTopic);
       currentTopic = {
         framework,
+        educationLevel: resolvedEduLevel,
         grade: resolvedGrade,
         gradeUncertain: isGradeUncertain,
         subject,
+        term: currentTerm,
         topicCode: labeledTopic[1],
         topic: `${labeledTopic[1]} ${labeledTopic[2].trim()}`,
         subtopics: [],
@@ -7044,16 +7842,18 @@ ${text.slice(0, 3e3)}`, hints.subject);
       activeListSection = null;
       continue;
     }
-    const topicMatch = line.match(/^(\d+\.\d+)\s*[-–:]?\s*([A-Z][^\d].{2,120})$/);
+    const topicMatch = line.match(/^(\d+\.\d+)\s*[-–:]?\s*([A-Z][^\d].{2,140})$/);
     if (topicMatch && !/^\d+\.\d+\.\d+/.test(line)) {
-      const cleanedTitle = topicMatch[2].replace(/\.{3,}\s*\d*$/, "").trim();
+      const cleanedTitle = topicMatch[2].replace(TOC_LINE_RE, "").trim();
       if (cleanedTitle.length >= 3) {
         if (currentTopic) drafts.push(currentTopic);
         currentTopic = {
           framework,
+          educationLevel: resolvedEduLevel,
           grade: resolvedGrade,
           gradeUncertain: isGradeUncertain,
           subject,
+          term: currentTerm,
           topicCode: topicMatch[1],
           topic: `${topicMatch[1]} ${cleanedTitle}`,
           subtopics: [],
@@ -7070,7 +7870,7 @@ ${text.slice(0, 3e3)}`, hints.subject);
     }
     const subMatch = line.match(/^(\d+\.\d+\.\d+)\s*[-–:]?\s*(.{3,180})$/);
     if (subMatch && !/^\d+\.\d+\.\d+\.\d+/.test(line) && currentTopic) {
-      const cleanedSub = subMatch[2].replace(/\.{3,}\s*\d*$/, "").trim();
+      const cleanedSub = subMatch[2].replace(TOC_LINE_RE, "").trim();
       if (cleanedSub.length >= 3) {
         currentSub = {
           code: subMatch[1],
@@ -7082,7 +7882,7 @@ ${text.slice(0, 3e3)}`, hints.subject);
         continue;
       }
     }
-    const outMatch = line.match(/^(\d+\.\d+\.\d+\.\d+)\s*[-–:]?\s*(.{5,300})$/);
+    const outMatch = line.match(/^(\d+\.\d+\.\d+\.\d+)\s*[-–:]?\s*(.{5,320})$/);
     if (outMatch && currentTopic) {
       pushOutcomeText(`${outMatch[1]} ${outMatch[2].trim()}`, outMatch[1]);
       activeListSection = "outcome";
@@ -7093,34 +7893,44 @@ ${text.slice(0, 3e3)}`, hints.subject);
       if (compMatch) {
         activeListSection = "competence";
         const inlineVal = compMatch[1].trim();
-        if (inlineVal) pushCompetenceText(inlineVal);
+        if (inlineVal) {
+          for (const part of splitPlanningItems(inlineVal)) pushPlanningDetail("competence", part);
+        }
         continue;
       }
       const objMatch = line.match(OUTCOME_HEADING_RE);
-      if (objMatch) {
+      if (objMatch || OUTCOME_SOLO_RE.test(line)) {
         activeListSection = "outcome";
-        const inlineVal = objMatch[1].trim();
-        if (inlineVal) pushOutcomeText(inlineVal);
+        const inlineVal = objMatch ? objMatch[1].trim() : "";
+        if (inlineVal) {
+          for (const part of splitPlanningItems(inlineVal)) pushPlanningDetail("outcome", part);
+        }
         continue;
       }
+      let matchedSection = false;
+      for (const sp of SECTION_PATTERNS) {
+        const sm = line.match(sp.re);
+        if (sm) {
+          activeListSection = sp.section;
+          const inlineVal = sm[1].trim();
+          if (inlineVal) {
+            for (const part of splitPlanningItems(inlineVal)) pushPlanningDetail(sp.section, part);
+          }
+          matchedSection = true;
+          break;
+        }
+      }
+      if (matchedSection) continue;
       if (activeListSection) {
         const bulletMatch = line.match(BULLET_LINE_RE);
         if (bulletMatch) {
-          if (activeListSection === "competence") {
-            pushCompetenceText(bulletMatch[1]);
-          } else {
-            pushOutcomeText(bulletMatch[1]);
-          }
+          pushPlanningDetail(activeListSection, bulletMatch[1]);
           continue;
         }
-        if (/^(?:learners|pupils|students|identify|describe|explain|calculate|solve|demonstrate|compare|apply|analyse|analyze|classify|draw|write|read|state|list|construct|measure|evaluate)\b/i.test(
+        if ((activeListSection === "outcome" || activeListSection === "competence") && /^(?:learners|pupils|students|identify|describe|explain|calculate|solve|demonstrate|compare|apply|analyse|analyze|classify|draw|write|read|state|list|construct|measure|evaluate)\b/i.test(
           line
         )) {
-          if (activeListSection === "competence") {
-            pushCompetenceText(line);
-          } else {
-            pushOutcomeText(line);
-          }
+          pushPlanningDetail(activeListSection, line);
           continue;
         }
       }
@@ -7273,15 +8083,23 @@ async function extractCurriculumFromUpload(params) {
     extractAllGrades
   };
   let extractedText = "";
-  let xlsxStructured = [];
+  let tableStructured = [];
   try {
     if (ext === "docx") {
-      const result = await mammoth.extractRawText({ buffer });
-      extractedText = (result.value || "").trim();
+      const [rawRes, htmlRes] = await Promise.all([
+        mammoth.extractRawText({ buffer }),
+        mammoth.convertToHtml({ buffer })
+      ]);
+      const parsedTables = parseDocxHtmlTables(htmlRes.value || "", originalFilename, hints);
+      tableStructured = parsedTables.structured;
+      const rawText = (rawRes.value || "").trim();
+      extractedText = parsedTables.tableTextParts.length > 0 ? `${parsedTables.tableTextParts.join("\n\n")}
+
+${rawText}`.trim() : rawText;
     } else if (ext === "xlsx") {
       const parsed = await parseSpreadsheetBuffer(buffer, originalFilename, hints);
       extractedText = parsed.text;
-      xlsxStructured = parsed.structured;
+      tableStructured = parsed.structured;
     } else if (ext === "pdf") {
       const parsed = await extractPdfText(new Uint8Array(buffer));
       extractedText = Array.isArray(parsed.text) ? parsed.text.join("\n").trim() : String(parsed.text || "").trim();
@@ -7306,15 +8124,17 @@ async function extractCurriculumFromUpload(params) {
       };
     }
   }
-  if (ext === "xlsx" && xlsxStructured.length > 0) {
-    const { detectedGrades, gradeUncertainCount } = summarizeGrades(xlsxStructured);
+  if ((ext === "xlsx" || ext === "docx") && tableStructured.length > 0) {
+    const { detectedGrades, gradeUncertainCount } = summarizeGrades(tableStructured);
+    const details = summarizeExtractionDetails(tableStructured);
+    const sourceLabel = ext === "xlsx" ? "spreadsheet rows" : "Word syllabus table(s)";
     return {
-      records: xlsxStructured,
+      records: tableStructured,
       extractionMethod: "deterministic",
       extractionStatus: "processed",
       detectedGrades,
       gradeUncertainCount,
-      extractionNotes: `Extracted ${xlsxStructured.length} structured topic record(s) directly from all spreadsheet rows${detectedGrades.length ? ` (${detectedGrades.join(", ")})` : ""}. Review before publishing.`
+      extractionNotes: `Extracted ${tableStructured.length} topic record(s) directly from ${sourceLabel} (${details})${detectedGrades.length ? ` across ${detectedGrades.join(", ")}` : ""}. Review before publishing.`
     };
   }
   const canonicalGradesList = CANONICAL_GRADES.join(", ");
@@ -7525,16 +8345,17 @@ ${chunks[idx]}`,
   );
   if (deterministicRecords.length > 0) {
     const { detectedGrades, gradeUncertainCount } = summarizeGrades(deterministicRecords);
+    const details = summarizeExtractionDetails(deterministicRecords);
     const gradesNote = detectedGrades.length > 0 ? ` across ${detectedGrades.join(", ")}` : "";
     const uncertainNote = gradeUncertainCount > 0 ? ` (${gradeUncertainCount} held for grade review)` : "";
-    const fallbackReason = ai ? ` (AI fallback${aiErrorNote ? `: ${aiErrorNote}` : ""})` : " (valid GEMINI_API_KEY not configured)";
+    const fallbackReason = ai ? ` (AI fallback${aiErrorNote ? `: ${aiErrorNote}` : ""})` : " (local parser \u2014 no API needed)";
     return {
       records: deterministicRecords,
       extractionMethod: "deterministic",
       extractionStatus: "processed",
       detectedGrades,
       gradeUncertainCount,
-      extractionNotes: `Extracted ${deterministicRecords.length} numbered topic record(s) via local syllabus parser${gradesNote}${uncertainNote}${fallbackReason}. Please review and enrich any missing outcomes before publishing.`
+      extractionNotes: `Extracted ${deterministicRecords.length} topic record(s) (${details})${gradesNote}${uncertainNote}${fallbackReason}. Review before publishing.`
     };
   }
   return {
@@ -7992,6 +8813,328 @@ var PlanningDatabase = class {
   }
 };
 var planningDb = new PlanningDatabase();
+
+// src/utils/diagramBuilder.ts
+var ALLOWED_TAGS = /* @__PURE__ */ new Set([
+  "svg",
+  "g",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "path",
+  "text",
+  "tspan",
+  "defs",
+  "marker",
+  "title",
+  "desc"
+]);
+var ALLOWED_ATTRS = /* @__PURE__ */ new Set([
+  "xmlns",
+  "viewbox",
+  "width",
+  "height",
+  "x",
+  "y",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "d",
+  "points",
+  "fill",
+  "fill-opacity",
+  "stroke",
+  "stroke-width",
+  "stroke-dasharray",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "opacity",
+  "transform",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "text-anchor",
+  "dominant-baseline",
+  "id",
+  "markerwidth",
+  "markerheight",
+  "refx",
+  "refy",
+  "orient",
+  "markerunits",
+  "marker-end",
+  "marker-start",
+  "letter-spacing"
+]);
+function escapeXml(text) {
+  return String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function truncateLabel(text, maxLen = 28) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}\u2026` : clean;
+}
+function sanitizeDiagramSvg(rawSvg) {
+  if (typeof rawSvg !== "string") return "";
+  let svg = rawSvg.trim();
+  if (!svg) return "";
+  svg = svg.replace(/^```(?:svg|xml|html)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  if (!/<svg\b/i.test(svg) || !/<\/svg>/i.test(svg)) return "";
+  svg = svg.replace(/<script[\s\S]*?<\/script>/gi, "");
+  svg = svg.replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "");
+  svg = svg.replace(/<style[\s\S]*?<\/style>/gi, "");
+  svg = svg.replace(/<!--[\s\S]*?-->/g, "");
+  svg = svg.replace(/<\/?([a-zA-Z][\w:-]*)(\s[^>]*)?\/?>/g, (full, tagName, attrs = "") => {
+    const tag = tagName.toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)) return "";
+    if (full.startsWith("</")) return `</${tag}>`;
+    const isSelfClosing = full.trim().endsWith("/>");
+    const safeAttrs = [];
+    const attrRe = /([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let m;
+    while ((m = attrRe.exec(attrs)) !== null) {
+      const name = m[1].toLowerCase();
+      const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (name.startsWith("on")) continue;
+      if (!ALLOWED_ATTRS.has(name)) continue;
+      if (/javascript:|vbscript:|data:|expression\s*\(|https?:|\/\//i.test(val)) {
+        if (name !== "xmlns") continue;
+        if (!/^http:\/\/www\.w3\.org\/2000\/svg$/i.test(val)) continue;
+      }
+      if ((name === "marker-end" || name === "marker-start") && !/^url\(#[\w-]+\)$/i.test(val)) {
+        continue;
+      }
+      safeAttrs.push(`${name === "viewbox" ? "viewBox" : name === "markerwidth" ? "markerWidth" : name === "markerheight" ? "markerHeight" : name === "refx" ? "refX" : name === "refy" ? "refY" : name === "markerunits" ? "markerUnits" : name}="${escapeXml(val)}"`);
+    }
+    if (tag === "svg" && !safeAttrs.some((a) => a.startsWith("xmlns="))) {
+      safeAttrs.unshift('xmlns="http://www.w3.org/2000/svg"');
+    }
+    const attrStr = safeAttrs.length ? ` ${safeAttrs.join(" ")}` : "";
+    return isSelfClosing ? `<${tag}${attrStr} />` : `<${tag}${attrStr}>`;
+  });
+  const start = svg.search(/<svg\b/i);
+  const end = svg.toLowerCase().lastIndexOf("</svg>");
+  if (start === -1 || end === -1 || end <= start) return "";
+  return svg.slice(start, end + 6);
+}
+function wrapSvg(body, width = 460, height = 220) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" font-family="Times New Roman, Georgia, serif"><rect x="1" y="1" width="${width - 2}" height="${height - 2}" fill="#ffffff" stroke="#cbd5e1" stroke-width="1" rx="4" /><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0f172a" /></marker></defs>${body}</svg>`;
+}
+function buildFractionNumberLineSvg(titleLabel) {
+  const parts = 8;
+  const x0 = 50;
+  const barW = 360;
+  const seg = barW / parts;
+  let bars = "";
+  for (let i = 0; i < parts; i++) {
+    const fill = i < 3 ? "#cbd5e1" : "#ffffff";
+    bars += `<rect x="${x0 + i * seg}" y="58" width="${seg}" height="44" fill="${fill}" stroke="#0f172a" stroke-width="1.5" />`;
+  }
+  let ticks = "";
+  const labels = ["0", "1/4", "1/2", "3/4", "1"];
+  for (let i = 0; i <= 4; i++) {
+    const tx = x0 + i * (barW / 4);
+    ticks += `<line x1="${tx}" y1="146" x2="${tx}" y2="162" stroke="#0f172a" stroke-width="1.5" />`;
+    ticks += `<text x="${tx}" y="179" font-size="12" text-anchor="middle" fill="#0f172a">${labels[i]}</text>`;
+  }
+  return wrapSvg(
+    `<text x="230" y="28" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">${escapeXml(truncateLabel(titleLabel, 42))}</text><text x="230" y="48" font-size="11" text-anchor="middle" fill="#334155">Fraction Bar Model (3 of 8 shaded = 3/8)</text>` + bars + `<line x1="${x0}" y1="154" x2="${x0 + barW}" y2="154" stroke="#0f172a" stroke-width="1.8" marker-end="url(#arrow)" />` + ticks + `<text x="230" y="202" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Mark or shade equivalent values on the number line above</text>`
+  );
+}
+function buildGeometryTriangleRectSvg() {
+  return wrapSvg(
+    `<text x="230" y="26" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Plane Shapes &amp; Right-Angled Triangle</text><polygon points="48,164 188,164 48,64" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" /><rect x="48" y="150" width="14" height="14" fill="none" stroke="#0f172a" stroke-width="1.3" /><text x="118" y="182" font-size="11.5" text-anchor="middle" fill="#0f172a">Base (b = 8 cm)</text><text x="34" y="118" font-size="11.5" text-anchor="middle" fill="#0f172a" transform="rotate(-90 34 118)">Height (h = 6 cm)</text><text x="132" y="106" font-size="11.5" text-anchor="start" fill="#0f172a">Hypotenuse (c)</text><rect x="255" y="76" width="165" height="88" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" /><rect x="255" y="152" width="12" height="12" fill="none" stroke="#0f172a" stroke-width="1.2" /><rect x="408" y="152" width="12" height="12" fill="none" stroke="#0f172a" stroke-width="1.2" /><text x="337" y="68" font-size="11.5" text-anchor="middle" fill="#0f172a">Length (l = 12 cm)</text><text x="434" y="122" font-size="11.5" text-anchor="middle" fill="#0f172a" transform="rotate(90 434 122)">Width (w = 5 cm)</text><text x="337" y="124" font-size="10.5" font-style="italic" text-anchor="middle" fill="#334155">Area = l \xD7 w</text><text x="230" y="204" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Not drawn to scale \u2014 use the labelled dimensions in your calculations</text>`
+  );
+}
+function buildCircleSvg() {
+  return wrapSvg(
+    `<text x="230" y="26" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Parts of a Circle</text><circle cx="220" cy="116" r="70" fill="#f8fafc" stroke="#0f172a" stroke-width="2" /><circle cx="220" cy="116" r="3" fill="#0f172a" /><line x1="150" y1="116" x2="290" y2="116" stroke="#0f172a" stroke-width="1.5" stroke-dasharray="4 3" /><line x1="220" y1="116" x2="269" y2="66" stroke="#0f172a" stroke-width="1.8" /><line x1="168" y1="162" x2="272" y2="162" stroke="#334155" stroke-width="1.5" /><text x="220" y="132" font-size="11" text-anchor="middle" fill="#0f172a">Centre (O)</text><text x="260" y="88" font-size="11" text-anchor="start" fill="#0f172a">Radius (r)</text><text x="190" y="109" font-size="11" text-anchor="middle" fill="#0f172a">Diameter (d)</text><text x="220" y="177" font-size="11" text-anchor="middle" fill="#334155">Chord</text><text x="315" y="114" font-size="11" text-anchor="start" fill="#0f172a">\u2190 Circumference</text><line x1="291" y1="112" x2="312" y2="112" stroke="#0f172a" stroke-width="1" /><text x="230" y="205" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">d = 2r \xB7 Circumference = 2\u03C0r \xB7 Area = \u03C0r\xB2</text>`
+  );
+}
+function buildVennDiagramSvg() {
+  return wrapSvg(
+    `<text x="230" y="24" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Two-Set Venn Diagram (Universal Set U)</text><rect x="64" y="38" width="332" height="148" fill="#ffffff" stroke="#0f172a" stroke-width="1.8" /><text x="76" y="56" font-size="13" font-weight="bold" fill="#0f172a">U</text><circle cx="192" cy="114" r="56" fill="#e2e8f0" fill-opacity="0.45" stroke="#0f172a" stroke-width="1.8" /><circle cx="268" cy="114" r="56" fill="#cbd5e1" fill-opacity="0.45" stroke="#0f172a" stroke-width="1.8" /><text x="150" y="76" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">A</text><text x="310" y="76" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">B</text><text x="230" y="118" font-size="12" font-weight="bold" text-anchor="middle" fill="#0f172a">A \u2229 B</text><text x="158" y="122" font-size="11" text-anchor="middle" fill="#334155">A only</text><text x="302" y="122" font-size="11" text-anchor="middle" fill="#334155">B only</text><text x="352" y="174" font-size="10.5" text-anchor="middle" fill="#475569">(A \u222A B)'</text><text x="230" y="206" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Insert elements into each region as directed</text>`
+  );
+}
+function buildArrowMappingSvg() {
+  return wrapSvg(
+    `<text x="230" y="26" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Arrow Diagram \u2014 Relation / Mapping</text><ellipse cx="128" cy="116" rx="54" ry="66" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" /><ellipse cx="332" cy="116" rx="54" ry="66" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" /><text x="128" y="42" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Domain (x)</text><text x="332" y="42" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Range (y)</text><text x="128" y="84" font-size="12" text-anchor="middle" fill="#0f172a">1</text><text x="128" y="119" font-size="12" text-anchor="middle" fill="#0f172a">2</text><text x="128" y="154" font-size="12" text-anchor="middle" fill="#0f172a">3</text><text x="332" y="84" font-size="12" text-anchor="middle" fill="#0f172a">2</text><text x="332" y="119" font-size="12" text-anchor="middle" fill="#0f172a">4</text><text x="332" y="154" font-size="12" text-anchor="middle" fill="#0f172a">6</text><line x1="146" y1="80" x2="310" y2="80" stroke="#0f172a" stroke-width="1.4" marker-end="url(#arrow)" /><line x1="146" y1="115" x2="310" y2="115" stroke="#0f172a" stroke-width="1.4" marker-end="url(#arrow)" /><line x1="146" y1="150" x2="310" y2="150" stroke="#0f172a" stroke-width="1.4" marker-end="url(#arrow)" /><text x="230" y="204" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Rule example: y = 2x \xB7 State the type of relation shown</text>`
+  );
+}
+function buildBarChartSvg() {
+  const bars = [
+    { label: "Mon", h: 62 },
+    { label: "Tue", h: 98 },
+    { label: "Wed", h: 74 },
+    { label: "Thu", h: 112 },
+    { label: "Fri", h: 86 }
+  ];
+  let barMarkup = "";
+  bars.forEach((b, i) => {
+    const x = 96 + i * 62;
+    const y = 166 - b.h;
+    barMarkup += `<rect x="${x}" y="${y}" width="38" height="${b.h}" fill="#cbd5e1" stroke="#0f172a" stroke-width="1.4" />`;
+    barMarkup += `<text x="${x + 19}" y="182" font-size="11" text-anchor="middle" fill="#0f172a">${b.label}</text>`;
+  });
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = 166 - i * 30;
+    grid += `<line x1="74" y1="${gy}" x2="412" y2="${gy}" stroke="#e2e8f0" stroke-width="1" />`;
+    grid += `<text x="66" y="${gy + 4}" font-size="10.5" text-anchor="end" fill="#334155">${i * 10}</text>`;
+  }
+  return wrapSvg(
+    `<text x="230" y="24" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Sample Bar Chart Grid (Data Representation)</text>` + grid + `<line x1="74" y1="166" x2="418" y2="166" stroke="#0f172a" stroke-width="1.8" marker-end="url(#arrow)" /><line x1="74" y1="166" x2="74" y2="40" stroke="#0f172a" stroke-width="1.8" marker-end="url(#arrow)" />` + barMarkup + `<text x="28" y="108" font-size="11" text-anchor="middle" fill="#0f172a" transform="rotate(-90 28 108)">Frequency</text><text x="245" y="204" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Replace labels and bar heights with your class data set</text>`
+  );
+}
+function buildWaterCycleSvg() {
+  return wrapSvg(
+    `<text x="230" y="24" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">The Water Cycle</text><rect x="165" y="42" width="130" height="36" rx="14" fill="#f8fafc" stroke="#0f172a" stroke-width="1.5" /><text x="230" y="64" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Condensation (Clouds)</text><rect x="316" y="98" width="118" height="38" rx="6" fill="#f8fafc" stroke="#0f172a" stroke-width="1.5" /><text x="375" y="121" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Precipitation</text><rect x="155" y="152" width="150" height="36" rx="6" fill="#e2e8f0" stroke="#0f172a" stroke-width="1.5" /><text x="230" y="174" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Collection (Rivers/Lakes)</text><rect x="26" y="98" width="118" height="38" rx="6" fill="#f8fafc" stroke="#0f172a" stroke-width="1.5" /><text x="85" y="121" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">Evaporation</text><line x1="296" y1="62" x2="364" y2="96" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" /><line x1="364" y1="138" x2="306" y2="168" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" /><line x1="154" y1="168" x2="96" y2="138" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" /><line x1="96" y1="96" x2="163" y2="62" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" /><text x="230" y="121" font-size="10.5" text-anchor="middle" fill="#334155">Heat from Sun \u2191</text>`
+  );
+}
+function buildFoodChainSvg() {
+  const boxes = [
+    { x: 24, label: "Sun", sub: "Energy Source" },
+    { x: 132, label: "Producer", sub: "e.g. Grass / Maize" },
+    { x: 240, label: "Consumer", sub: "e.g. Goat / Locust" },
+    { x: 348, label: "Decomposer", sub: "Bacteria / Fungi" }
+  ];
+  let markup = `<text x="230" y="28" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Simple Food Chain &amp; Energy Flow</text>`;
+  boxes.forEach((b, i) => {
+    markup += `<rect x="${b.x}" y="82" width="88" height="58" rx="6" fill="#f8fafc" stroke="#0f172a" stroke-width="1.5" />`;
+    markup += `<text x="${b.x + 44}" y="106" font-size="11.5" font-weight="bold" text-anchor="middle" fill="#0f172a">${b.label}</text>`;
+    markup += `<text x="${b.x + 44}" y="124" font-size="9.5" text-anchor="middle" fill="#334155">${b.sub}</text>`;
+    if (i < boxes.length - 1) {
+      markup += `<line x1="${b.x + 89}" y1="111" x2="${boxes[i + 1].x - 3}" y2="111" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" />`;
+    }
+  });
+  markup += `<text x="230" y="182" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Arrows show the direction of energy transfer from one organism to the next</text>`;
+  return wrapSvg(markup);
+}
+function buildElectricCircuitSvg() {
+  return wrapSvg(
+    `<text x="230" y="26" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Simple Series Electric Circuit</text><polyline points="110,64 110,164 350,164 350,64 110,64" fill="none" stroke="#0f172a" stroke-width="1.8" /><rect x="206" y="148" width="48" height="32" fill="#ffffff" stroke="none" /><line x1="222" y1="146" x2="222" y2="182" stroke="#0f172a" stroke-width="2.2" /><line x1="238" y1="154" x2="238" y2="174" stroke="#0f172a" stroke-width="3.5" /><text x="210" y="142" font-size="12" font-weight="bold" fill="#0f172a">+</text><text x="245" y="142" font-size="12" font-weight="bold" fill="#0f172a">\u2212</text><text x="230" y="198" font-size="11" text-anchor="middle" fill="#0f172a">Cell / Battery</text><circle cx="230" cy="64" r="18" fill="#ffffff" stroke="#0f172a" stroke-width="1.8" /><line x1="217" y1="51" x2="243" y2="77" stroke="#0f172a" stroke-width="1.5" /><line x1="243" y1="51" x2="217" y2="77" stroke="#0f172a" stroke-width="1.5" /><text x="230" y="42" font-size="11" text-anchor="middle" fill="#0f172a">Bulb (Load)</text><rect x="340" y="96" width="20" height="36" fill="#ffffff" stroke="none" /><circle cx="350" cy="96" r="3.5" fill="#ffffff" stroke="#0f172a" stroke-width="1.5" /><circle cx="350" cy="132" r="3.5" fill="#ffffff" stroke="#0f172a" stroke-width="1.5" /><line x1="350" y1="132" x2="372" y2="102" stroke="#0f172a" stroke-width="1.8" /><text x="380" y="118" font-size="11" text-anchor="start" fill="#0f172a">Switch</text><text x="100" y="118" font-size="11" text-anchor="end" fill="#0f172a">Connecting</text><text x="100" y="131" font-size="11" text-anchor="end" fill="#0f172a">Wire</text>`
+  );
+}
+function buildCompassRoseSvg() {
+  return wrapSvg(
+    `<text x="230" y="26" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Compass Rose (Cardinal &amp; Intercardinal Directions)</text><circle cx="230" cy="116" r="56" fill="#f8fafc" stroke="#0f172a" stroke-width="1.4" stroke-dasharray="3 3" /><line x1="230" y1="48" x2="230" y2="184" stroke="#0f172a" stroke-width="2" marker-start="url(#arrow)" /><line x1="162" y1="116" x2="298" y2="116" stroke="#0f172a" stroke-width="2" /><line x1="184" y1="70" x2="276" y2="162" stroke="#334155" stroke-width="1.2" /><line x1="276" y1="70" x2="184" y2="162" stroke="#334155" stroke-width="1.2" /><text x="230" y="42" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">N</text><text x="230" y="200" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">S</text><text x="309" y="120" font-size="13" font-weight="bold" text-anchor="start" fill="#0f172a">E</text><text x="151" y="120" font-size="13" font-weight="bold" text-anchor="end" fill="#0f172a">W</text><text x="285" y="65" font-size="10.5" fill="#334155">NE</text><text x="285" y="173" font-size="10.5" fill="#334155">SE</text><text x="175" y="173" font-size="10.5" text-anchor="end" fill="#334155">SW</text><text x="175" y="65" font-size="10.5" text-anchor="end" fill="#334155">NW</text>`
+  );
+}
+function buildConceptFlowSvg(topic, subTopic, nodes) {
+  const labels = [
+    truncateLabel(topic || "Main Topic", 20),
+    truncateLabel(subTopic || "Key Concept", 20),
+    truncateLabel(nodes[0] || "Worked Example", 20),
+    truncateLabel(nodes[1] || "Practice / Check", 20)
+  ];
+  const xs = [20, 130, 240, 350];
+  let markup = `<text x="230" y="28" font-size="13" font-weight="bold" text-anchor="middle" fill="#0f172a">Lesson Concept Flow Diagram</text>`;
+  labels.forEach((lbl, i) => {
+    markup += `<rect x="${xs[i]}" y="76" width="90" height="68" rx="8" fill="${i === 0 ? "#e2e8f0" : "#ffffff"}" stroke="#0f172a" stroke-width="1.5" />`;
+    markup += `<text x="${xs[i] + 45}" y="97" font-size="9.5" font-weight="bold" text-anchor="middle" fill="#475569">STEP ${i + 1}</text>`;
+    markup += `<text x="${xs[i] + 45}" y="118" font-size="10.5" font-weight="bold" text-anchor="middle" fill="#0f172a">${escapeXml(lbl)}</text>`;
+    if (i < labels.length - 1) {
+      markup += `<line x1="${xs[i] + 91}" y1="110" x2="${xs[i + 1] - 3}" y2="110" stroke="#0f172a" stroke-width="1.6" marker-end="url(#arrow)" />`;
+    }
+  });
+  markup += `<text x="230" y="182" font-size="10.5" font-style="italic" text-anchor="middle" fill="#475569">Chalkboard visual organizer \u2014 add specific facts or labels under each step</text>`;
+  return wrapSvg(markup);
+}
+function buildDiagramsForTopic(params) {
+  const haystack = `${params.subject} ${params.topic} ${params.subTopic} ${(params.outcomes ?? []).join(" ")}`.toLowerCase();
+  const diagrams = [];
+  if (/fraction|decimal|percent|ratio|number line|half|quarter/.test(haystack)) {
+    diagrams.push({
+      title: `Fraction Bar Model & Number Line \u2014 ${truncateLabel(params.subTopic || params.topic, 34)}`,
+      caption: "Printable chalkboard visual for comparing parts of a whole and plotting fractions on a number line.",
+      svg: buildFractionNumberLineSvg(params.subTopic || "Fractions & Number Line")
+    });
+  }
+  if (/triangle|rectangle|square|perimeter|area|angle|polygon|geometry|pythagor|quadrilateral/.test(haystack)) {
+    diagrams.push({
+      title: "Labelled Plane Shapes & Right-Angled Triangle",
+      caption: "Use the dimensions shown to calculate perimeter, area, or missing sides/angles.",
+      svg: buildGeometryTriangleRectSvg()
+    });
+  }
+  if (/circle|radius|diameter|circumference|chord|arc|sector/.test(haystack)) {
+    diagrams.push({
+      title: "Parts of a Circle",
+      caption: "Key definitions: centre (O), radius (r), diameter (d), chord, and circumference.",
+      svg: buildCircleSvg()
+    });
+  }
+  if (/\bset\b|\bsets\b|venn|union|intersection|complement/.test(haystack)) {
+    diagrams.push({
+      title: "Two-Set Venn Diagram",
+      caption: "Label elements belonging to A only, B only, the intersection (A \u2229 B), and outside.",
+      svg: buildVennDiagramSvg()
+    });
+  }
+  if (/relation|mapping|function|domain|range|arrow diagram|ordered pair/.test(haystack)) {
+    diagrams.push({
+      title: "Arrow Diagram (Domain to Range)",
+      caption: "Illustrates one-to-one, one-to-many, or many-to-one relations between sets.",
+      svg: buildArrowMappingSvg()
+    });
+  }
+  if (/bar chart|graph|statistic|frequency|data|tally|histogram|chart/.test(haystack)) {
+    diagrams.push({
+      title: "Bar Chart Axes & Frequency Grid",
+      caption: "Label axes, choose a uniform scale, and plot frequencies from class observations.",
+      svg: buildBarChartSvg()
+    });
+  }
+  if (/water cycle|evaporat|condensat|precipitat|rain|transpir/.test(haystack)) {
+    diagrams.push({
+      title: "The Water Cycle",
+      caption: "Shows how heat from the Sun drives evaporation, condensation, precipitation, and collection.",
+      svg: buildWaterCycleSvg()
+    });
+  }
+  if (/food chain|ecosystem|photosynth|plant|producer|consumer|decomposer|ecology/.test(haystack)) {
+    diagrams.push({
+      title: "Food Chain & Energy Flow",
+      caption: "Trace energy transfer from the Sun through producers, consumers, and decomposers.",
+      svg: buildFoodChainSvg()
+    });
+  }
+  if (/circuit|electric|current|voltage|battery|bulb|switch|resistor|conduct/.test(haystack)) {
+    diagrams.push({
+      title: "Simple Series Electric Circuit",
+      caption: "Standard schematic symbols for a cell/battery, connecting wire, open switch, and bulb.",
+      svg: buildElectricCircuitSvg()
+    });
+  }
+  if (/compass|direction|cardinal|bearing|map|north|south|east|west|latitude|longitude/.test(haystack)) {
+    diagrams.push({
+      title: "Compass Rose \u2014 Directions",
+      caption: "Cardinal (N, E, S, W) and intercardinal (NE, SE, SW, NW) directions.",
+      svg: buildCompassRoseSvg()
+    });
+  }
+  if (diagrams.length === 0) {
+    const cleanOutcomes = (params.outcomes ?? []).map(
+      (o) => o.replace(/^\d+(?:\.\d+)*\s*[-–:.]?\s*/, "").trim()
+    );
+    diagrams.push({
+      title: `Visual Concept Flow \u2014 ${truncateLabel(params.subTopic || params.topic, 34)}`,
+      caption: "Printable teaching sequence diagram for board explanation and learner notebooks.",
+      svg: buildConceptFlowSvg(params.topic, params.subTopic, cleanOutcomes)
+    });
+  }
+  return diagrams.slice(0, 2);
+}
 
 // src/utils/templateGenerator.ts
 function formatWeekRange(termStartDate, weekIndex) {
@@ -8649,11 +9792,17 @@ function phraseQuestionFromOutcome(params) {
 }
 function buildAssessmentTemplate(input) {
   const units = flattenContext(input);
-  const totalMarks = Math.min(200, Math.max(10, Math.round(input.totalMarks || 50)));
-  const count = Math.min(40, Math.max(3, Math.round(input.questionCount || 10)));
+  const count = Math.min(500, Math.max(3, Math.round(input.questionCount || 10)));
+  const totalMarks = Math.min(500, Math.max(count, Math.round(input.totalMarks || 50)));
   const difficulty = input.difficulty || "standard";
   const requestedTypes = uniqueNonEmpty(input.questionTypes ?? []);
   const useFlexible = requestedTypes.length > 0;
+  const diagrams = input.includeDiagrams !== false ? buildDiagramsForTopic({
+    subject: input.subject,
+    topic: units[0]?.topic || input.topic,
+    subTopic: units[0]?.subTopic || input.subTopic,
+    outcomes: units.flatMap((u) => u.outcomes)
+  }) : void 0;
   const targets = [];
   for (const unit of units) {
     if (unit.outcomes.length > 0) {
@@ -8763,7 +9912,8 @@ function buildAssessmentTemplate(input) {
     sectionBMarks,
     sectionA,
     sectionB,
-    flexibleItems
+    flexibleItems,
+    diagrams
   };
 }
 function buildLessonNotesTemplate(input) {
@@ -8850,7 +10000,13 @@ function buildLessonNotesTemplate(input) {
     subTopic: first.subTopic,
     title: `${input.grade} ${input.subject} \u2014 Lesson Notes: ${first.subTopic}`,
     subtitle: `${input.framework} \xB7 ${input.term} ${input.academicYear} \xB7 Built from Syllabus (No AI)`,
-    summary: `Structured chalkboard lesson notes prepared directly from your selected ${input.framework} syllabus record(s) with no AI API calls. Click Edit to add textbook definitions, diagrams, and worked examples.`,
+    summary: `Structured chalkboard lesson notes prepared directly from your selected ${input.framework} syllabus record(s) with no AI API calls. Click Edit to add textbook definitions, examples, or adjustments.`,
+    diagrams: input.includeDiagrams !== false ? buildDiagramsForTopic({
+      subject: input.subject,
+      topic: first.topic,
+      subTopic: first.subTopic,
+      outcomes: allOutcomes
+    }) : void 0,
     sections: [
       {
         heading: objectiveHeading,
@@ -8945,7 +10101,7 @@ function buildActivitySheetTemplate(input) {
       input,
       "activity_sheet",
       `${input.grade} ${input.subject} \u2014 Learner Activity Sheet: ${first.subTopic}`,
-      `Printable learner worksheet phrased directly from your selected ${input.framework} syllabus outcomes (no AI used). Add specific textbook diagrams or numerical values where bracketed before copying.`
+      `Printable learner worksheet phrased directly from your selected ${input.framework} syllabus outcomes (no AI used). Add specific textbook values where bracketed before copying.`
     ),
     sections: [
       {
@@ -9867,6 +11023,18 @@ function getSchemaForDocType(type) {
               "markingScheme"
             ]
           }
+        },
+        diagrams: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              caption: { type: "string" },
+              svg: { type: "string" }
+            },
+            required: ["title", "caption", "svg"]
+          }
         }
       },
       required: [
@@ -9918,6 +11086,18 @@ function getSchemaForDocType(type) {
       tableRows: {
         type: "array",
         items: { type: "array", items: { type: "string" } }
+      },
+      diagrams: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            caption: { type: "string" },
+            svg: { type: "string" }
+          },
+          required: ["title", "caption", "svg"]
+        }
       }
     },
     required: [
@@ -10072,23 +11252,27 @@ ${contextBlock} ${notesBlock}`;
   }
   if (type === "assessment") {
     const requestedTypes = Array.isArray(payload.questionTypes) && payload.questionTypes.length > 0 ? payload.questionTypes : ["mcq", "structured"];
-    const requestedCount = clampInt(payload.questionCount, 3, 40, 12);
+    const requestedCount = clampInt(payload.questionCount, 3, 500, 12);
     const difficulty = payload.difficulty || "mixed";
+    const wantsDiagrams2 = payload.includeDiagrams !== false;
     const secAMarks = Math.max(5, Math.round(totalMarks * 0.4));
     const secBMarks = Math.max(5, totalMarks - secAMarks);
-    const numSecB = Math.max(2, Math.round(secBMarks / 3));
+    const secACount = Math.max(2, Math.floor(requestedCount * 0.5));
+    const numSecB = Math.max(2, requestedCount - secACount);
+    const diagramPrompt = wantsDiagrams2 ? `
+- diagrams: Include 1 to 2 clean, printable, black-and-white textbook-style vector SVG diagrams relevant to ${topic} (${subTopic || topic}) in diagrams[]. Each svg MUST start with <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 220" width="460" height="220">, use a white background (#ffffff), dark ink strokes (#0f172a), crisp labels, and ONLY basic SVG tags (rect, circle, ellipse, line, polyline, polygon, path, text, defs, marker). Do NOT include scripts, styles, foreignObject, images, or external URLs.` : "";
     return `Generate a professional Zambian Assessment / Examination Paper with Marking Scheme and Outcome Alignment in JSON.
 School: ${profile.schoolName}.
 Exam Title: ${eczLevel} \u2014 ${subject} (${grade}).
 Subject: ${subject}, Grade: ${grade}, Framework: ${framework}, Term: ${activeTerm}, Difficulty: ${difficulty.toUpperCase()}, Total Marks: ${totalMarks}, Duration: "${totalMarks >= 60 ? "1 hr 45 min" : "1 hr 30 min"}".
 Topic Coverage: ${topic}${subTopic ? ` (${subTopic})` : ""}.
 Requested Question Types: ${requestedTypes.join(", ")}.
-Requested Total Flexible Question Items: ${requestedCount} (marks MUST sum accurately to ${totalMarks}).
+Requested Total Question Items: ${requestedCount} (no 40-question cap \u2014 generate ALL ${requestedCount} items accurately; marks MUST sum to ${totalMarks}).
 Instructions: 4 standard candidate instructions.
 Structure:
-- sectionAMarks: ${secAMarks}. Generate concise Multiple Choice questions (up to 10 items) numbered sequentially with options A\u2013D, correctOption, explanation.
-- sectionBMarks: ${secBMarks}. Generate ${numSecB} structured questions with prompt, answerGuide, explanation.
-- flexibleItems: Generate EXACTLY ${requestedCount} items strictly covering the requested questionTypes (${requestedTypes.join(", ")}), difficulty (${difficulty}), and summing to ${totalMarks} marks. Each item MUST include: number, questionType (one of: mcq, true_false, fill_blank, short_answer, structured, practical, competency_based), marks, prompt, options (for mcq/true_false), linkedOutcome (exact official outcome/competency code & description this question assesses), answerGuide, and markingScheme.
+- sectionAMarks: ${secAMarks}. Generate concise Multiple Choice questions (${Math.min(secACount, requestedCount)} items, numbered sequentially) with options A\u2013D, correctOption, explanation.
+- sectionBMarks: ${secBMarks}. Generate ${Math.min(numSecB, requestedCount)} structured questions with prompt, answerGuide, explanation.
+- flexibleItems: Generate EXACTLY ${requestedCount} items strictly covering the requested questionTypes (${requestedTypes.join(", ")}), difficulty (${difficulty}), and summing to ${totalMarks} marks. Each item MUST include: number, questionType (one of: mcq, true_false, fill_blank, short_answer, structured, practical, competency_based), marks, prompt, options (for mcq/true_false), linkedOutcome (exact official outcome/competency code & description this question assesses), answerGuide, and markingScheme.${diagramPrompt}
 ${sourceDocBlock}${officialContext}
 ${contextBlock} ${notesBlock}`;
   }
@@ -10150,9 +11334,12 @@ ${sourceDocBlock}`,
 - tableColumns: ["Resource / Aid", "Purpose & Outcome Linked", "Local Materials Needed", "How to Prepare", "How Learners Use It"]
 - tableRows: 5 to 6 concrete resource rows.`
   };
+  const wantsDiagrams = payload.includeDiagrams !== false && type === "lesson_notes";
+  const diagramInstruction = wantsDiagrams ? `
+- diagrams: Include 1 to 2 clean, printable, black-and-white textbook-style vector SVG diagrams matching ${topic} (${subTopic || topic}). Each svg MUST start with <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 220" width="460" height="220">, use white background (#ffffff), dark ink strokes (#0f172a), crisp labels, and ONLY basic SVG tags (rect, circle, ellipse, line, polyline, polygon, path, text, defs, marker). Do NOT include scripts, styles, foreignObject, images, or external URLs.` : "";
   return `${toolPrompts[type] ?? toolPrompts.lesson_notes}
 School: ${profile.schoolName}, Teacher: ${profile.teacherName}, Subject: ${subject}, Grade: ${grade}, Framework: ${framework}, Term: ${activeTerm}, Year: ${profile.academicYear}.
-Topic: ${topic}. Sub-Topic: ${subTopic || topic}. ${specificOutcome ? `Focus Outcome: ${specificOutcome}.` : ""}
+Topic: ${topic}. Sub-Topic: ${subTopic || topic}. ${specificOutcome ? `Focus Outcome: ${specificOutcome}.` : ""}${diagramInstruction}
 ${officialContext}
 ${contextBlock} ${notesBlock}
 Ensure every row in tableRows has the exact same length as tableColumns.`;
@@ -10342,8 +11529,21 @@ async function startServer() {
     });
   }
   registerAppRoutes(app);
-  app.get("/api/curriculum/stats", (_req, res) => {
-    res.json(curriculumDb.getStats());
+  const sendCurriculumJson = (req, res, payload, scopeKey) => {
+    const versionToken = curriculumDb.getCacheToken();
+    const etag = `W/"cur-${Buffer.from(`${versionToken}:${scopeKey}`).toString("base64url").slice(0, 28)}"`;
+    res.setHeader("ETag", etag);
+    res.setHeader("X-Curriculum-Version", String(curriculumDb.getVersion()));
+    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=60");
+    const inm = req.headers["if-none-match"];
+    if (typeof inm === "string" && inm.split(",").some((tag) => tag.trim() === etag)) {
+      res.status(304).end();
+      return;
+    }
+    res.json(payload);
+  };
+  app.get("/api/curriculum/stats", (req, res) => {
+    sendCurriculumJson(req, res, curriculumDb.getStats(), "stats");
   });
   app.get("/api/curriculum/browse", (req, res) => {
     const fwParam = clampStr(req.query.framework, 10, "");
@@ -10358,21 +11558,31 @@ async function startServer() {
       subject,
       q
     }).filter((r) => r.isActive !== false);
-    res.json({ items, total: items.length });
+    sendCurriculumJson(
+      req,
+      res,
+      { items, total: items.length },
+      `browse:${framework || ""}:${grade || ""}:${subject || ""}:${q || ""}`
+    );
   });
-  app.get("/api/curriculum/frameworks", (_req, res) => {
-    res.json({ items: curriculumDb.getFrameworks() });
+  app.get("/api/curriculum/frameworks", (req, res) => {
+    sendCurriculumJson(req, res, { items: curriculumDb.getFrameworks() }, "frameworks");
   });
   app.get("/api/curriculum/grades", (req, res) => {
     const fw = req.query.framework;
     const validFw = fw && ALLOWED_FRAMEWORKS.includes(fw) ? fw : void 0;
-    res.json({ items: curriculumDb.getGrades(validFw) });
+    sendCurriculumJson(req, res, { items: curriculumDb.getGrades(validFw) }, `grades:${validFw || ""}`);
   });
   app.get("/api/curriculum/subjects", (req, res) => {
     const fw = req.query.framework;
     const validFw = fw && ALLOWED_FRAMEWORKS.includes(fw) ? fw : void 0;
     const grade = clampStr(req.query.grade, 80, "");
-    res.json({ items: curriculumDb.getSubjects(validFw, grade || void 0) });
+    sendCurriculumJson(
+      req,
+      res,
+      { items: curriculumDb.getSubjects(validFw, grade || void 0) },
+      `subjects:${validFw || ""}:${grade}`
+    );
   });
   app.get("/api/curriculum/topics", (req, res) => {
     const fw = req.query.framework;
@@ -10380,24 +11590,50 @@ async function startServer() {
     const grade = clampStr(req.query.grade, 80, "");
     const subject = clampStr(req.query.subject, 100, "");
     const q = clampStr(req.query.q, 120, "");
+    const includeFallback = req.query.includeFallback === "1";
+    const compact = req.query.compact === "1";
     if (!grade || !subject) {
       res.json({ items: [] });
       return;
     }
-    const items = curriculumDb.getTopics({
+    const rawItems = curriculumDb.getTopics({
       framework: validFw,
       grade,
       subject,
       q,
-      includeFallbackLevel: req.query.includeFallback === "1"
+      includeFallbackLevel: includeFallback
     });
+    const items = compact ? rawItems.map((t) => ({
+      id: t.id,
+      framework: t.framework,
+      educationLevel: t.educationLevel,
+      grade: t.grade,
+      subject: t.subject,
+      term: t.term,
+      topicCode: t.topicCode,
+      topic: t.topic,
+      competences: t.competences,
+      matchScope: t.matchScope,
+      subtopicCount: t.subtopics.length,
+      // Keep lightweight subtopic stubs for Scheme of Work weekly pickers without nested outcomes
+      subtopics: t.subtopics.map((s) => ({
+        id: s.id,
+        code: s.code,
+        title: s.title,
+        outcomes: []
+      }))
+    })) : rawItems;
     const diagnostics = curriculumDb.getSelectionDiagnostics({
       framework: validFw,
       grade,
       subject
     });
-    res.setHeader("Cache-Control", "no-store");
-    res.json({ items, total: items.length, diagnostics });
+    sendCurriculumJson(
+      req,
+      res,
+      { items, total: items.length, diagnostics },
+      `topics:${validFw || ""}:${grade}:${subject}:${q}:${includeFallback ? 1 : 0}:${compact ? 1 : 0}`
+    );
   });
   app.get("/api/curriculum/subtopics", (req, res) => {
     const rawIds = clampStr(req.query.topicIds, 12e3, "");
@@ -10409,7 +11645,12 @@ async function startServer() {
       res.json({ items: [] });
       return;
     }
-    res.json({ items: curriculumDb.getSubtopics({ topicIds, q, framework }) });
+    sendCurriculumJson(
+      req,
+      res,
+      { items: curriculumDb.getSubtopics({ topicIds, q, framework }) },
+      `sub:${framework || ""}:${topicIds.length}:${rawIds.slice(0, 80)}:${q}`
+    );
   });
   app.get("/api/curriculum/outcomes", (req, res) => {
     const rawTopicIds = clampStr(req.query.topicIds, 12e3, "");
@@ -10423,7 +11664,12 @@ async function startServer() {
       res.json({ items: [] });
       return;
     }
-    res.json({ items: curriculumDb.getOutcomes({ topicIds, subtopicIds, q, framework }) });
+    sendCurriculumJson(
+      req,
+      res,
+      { items: curriculumDb.getOutcomes({ topicIds, subtopicIds, q, framework }) },
+      `out:${framework || ""}:${topicIds.length}:${subtopicIds.length}:${rawTopicIds.slice(0, 60)}:${q}`
+    );
   });
   app.get("/api/curriculum/context", (req, res) => {
     const fw = req.query.framework || "CBC";
@@ -11245,10 +12491,11 @@ async function startServer() {
       weekNumber: clampInt(body.weekNumber, 1, 14, 1),
       dayOfWeek: clampStr(body.dayOfWeek, 20, "") || void 0,
       durationMinutes: clampInt(body.durationMinutes, 20, 120, 40),
-      totalMarks: clampInt(body.totalMarks, 10, 200, 50),
-      questionCount: clampInt(body.questionCount, 3, 40, 12),
+      totalMarks: clampInt(body.totalMarks, 10, 500, 50),
+      questionCount: clampInt(body.questionCount, 3, 500, 12),
       difficulty,
       questionTypes,
+      includeDiagrams: body.includeDiagrams !== false,
       classroomContext: Array.isArray(body.classroomContext) ? body.classroomContext.slice(0, 6).map((c) => clampStr(c, 80)).filter(Boolean) : [],
       customNotes: clampStr(body.customNotes, 1e3, "") || void 0,
       curriculumContext: dbContext,
@@ -11381,7 +12628,8 @@ async function startServer() {
     ];
     const questionTypes = Array.isArray(body.questionTypes) ? body.questionTypes.filter((q) => ALLOWED_QTYPES.includes(q)) : void 0;
     const difficulty = body.difficulty && ALLOWED_DIFF.includes(body.difficulty) ? body.difficulty : "mixed";
-    const questionCount = clampInt(body.questionCount, 3, 40, 12);
+    const questionCount = clampInt(body.questionCount, 3, 500, 12);
+    const includeDiagrams = body.includeDiagrams !== false;
     const sanitizedPayload = {
       type,
       framework,
@@ -11414,10 +12662,11 @@ async function startServer() {
       dayOfWeek,
       durationMinutes: clampInt(body.durationMinutes, 30, 120, 40),
       eczLevel: clampStr(body.eczLevel, 100, "End-of-Term Assessment"),
-      totalMarks: clampInt(body.totalMarks, 10, 100, 50),
+      totalMarks: clampInt(body.totalMarks, 10, 500, 50),
       questionCount,
       difficulty,
       questionTypes,
+      includeDiagrams,
       classroomContext: Array.isArray(body.classroomContext) ? body.classroomContext.slice(0, 8).map((c) => clampStr(c, 80)) : [],
       customNotes: clampStr(body.customNotes, 600, ""),
       schemeId,
@@ -11480,6 +12729,32 @@ async function startServer() {
         parsed.framework = framework;
         parsed.difficulty = difficulty;
         parsed.questionTypes = questionTypes;
+      }
+      const diagramCapableTypes = /* @__PURE__ */ new Set([
+        "assessment",
+        "lesson_notes"
+      ]);
+      if (diagramCapableTypes.has(sanitizedPayload.type)) {
+        if (!includeDiagrams) {
+          delete parsed.diagrams;
+        } else {
+          const rawDiagrams = Array.isArray(parsed.diagrams) ? parsed.diagrams : [];
+          const cleanedDiagrams = rawDiagrams.map((d) => {
+            const svg = sanitizeDiagramSvg(String(d?.svg ?? ""));
+            if (!svg) return null;
+            return {
+              title: clampStr(d?.title, 120, "Diagram"),
+              caption: clampStr(d?.caption, 240, "") || void 0,
+              svg
+            };
+          }).filter((d) => d !== null).slice(0, 3);
+          parsed.diagrams = cleanedDiagrams.length > 0 ? cleanedDiagrams : buildDiagramsForTopic({
+            subject: sanitizedPayload.subject,
+            topic: sanitizedPayload.topic,
+            subTopic: sanitizedPayload.subTopic || sanitizedPayload.topic,
+            outcomes: sanitizedPayload.specificOutcome ? [sanitizedPayload.specificOutcome] : []
+          });
+        }
       }
       if (caller) {
         recordUserUsage(caller.uid);
@@ -11912,6 +13187,44 @@ ${JSON.stringify(docForPrompt)}`,
   } else {
     const distPath = resolveFrontendDir();
     if (distPath) {
+      const gzipCache = /* @__PURE__ */ new Map();
+      app.get(/\.(js|css|svg|html)$/, async (req, res, next) => {
+        if (!String(req.headers["accept-encoding"] || "").includes("gzip")) {
+          next();
+          return;
+        }
+        const safeRel = path6.normalize(req.path).replace(/^(\.\.(\/|\\|$))+/, "");
+        const fullPath = path6.resolve(distPath, `.${path6.sep}${safeRel}`);
+        if (!fullPath.startsWith(distPath + path6.sep) || !fs5.existsSync(fullPath)) {
+          next();
+          return;
+        }
+        try {
+          let gz = gzipCache.get(fullPath);
+          if (!gz) {
+            const raw = fs5.readFileSync(fullPath);
+            if (raw.length < 1024) {
+              next();
+              return;
+            }
+            const zlib = await import("node:zlib");
+            gz = zlib.gzipSync(raw, { level: 6 });
+            if (req.path.startsWith("/assets/")) gzipCache.set(fullPath, gz);
+          }
+          const mime = req.path.endsWith(".js") ? "application/javascript; charset=utf-8" : req.path.endsWith(".css") ? "text/css; charset=utf-8" : req.path.endsWith(".svg") ? "image/svg+xml" : "text/html; charset=utf-8";
+          res.setHeader("Content-Type", mime);
+          res.setHeader("Content-Encoding", "gzip");
+          res.setHeader("Vary", "Accept-Encoding");
+          if (req.path.endsWith(".html")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          } else if (req.path.startsWith("/assets/")) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          }
+          res.send(gz);
+        } catch {
+          next();
+        }
+      });
       app.use(
         express.static(distPath, {
           index: false,
@@ -11938,7 +13251,7 @@ ${JSON.stringify(docForPrompt)}`,
           if (err && !res.headersSent) {
             console.error("Failed to serve frontend index.html:", err);
             res.status(503).type("html").send(
-              '<!doctype html><html><body style="font-family:sans-serif;background:#0B1730;color:#E8EEF8;padding:40px"><h2>Luta Plan frontend temporarily unavailable</h2><p>Could not read <code>index.html</code> from the built frontend directory. Check file permissions for <code>web/</code> or <code>dist/</code>.</p></body></html>'
+              '<!doctype html><html><body style="font-family:sans-serif;background:#08414c;color:#ecf7f6;padding:40px"><h2>Luta Plan frontend temporarily unavailable</h2><p>Could not read <code>index.html</code> from the built frontend directory. Check file permissions for <code>web/</code> or <code>dist/</code>.</p></body></html>'
             );
           }
         });
